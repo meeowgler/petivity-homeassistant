@@ -164,6 +164,13 @@ LATEST_SENSORS: tuple[LatestSensorDescription, ...] = (
     ),
 )
 
+MACHINE_LAST_SCOOPED = LatestSensorDescription(
+    key="last_scooped",
+    translation_key="last_scooped",
+    device_class=SensorDeviceClass.TIMESTAMP,
+    value_fn=lambda e: _time((e or {}).get("startTime")),
+)
+
 CAT_WEIGHT = LatestSensorDescription(
     key="weight",
     device_class=SensorDeviceClass.WEIGHT,
@@ -187,6 +194,7 @@ async def async_setup_entry(
         entities += [MachineSensor(coordinator, machine_id, d) for d in MACHINE_SENSORS]
         entities += [MachineCountSensor(coordinator, machine_id, d) for d in COUNT_SENSORS]
         entities.append(MachineLatestSensor(coordinator, machine_id, LATEST_SENSORS[0]))
+        entities.append(MachineScoopSensor(coordinator, machine_id, MACHINE_LAST_SCOOPED))
     for cat_id in data.cats:
         entities += [CatCountSensor(coordinator, cat_id, d) for d in COUNT_SENSORS]
         entities += [CatLatestSensor(coordinator, cat_id, d) for d in (*LATEST_SENSORS, CAT_WEIGHT)]
@@ -241,6 +249,16 @@ class MachineLatestSensor(PetivityMachineEntity, SensorEntity):
     def native_value(self) -> Any:
         return self.entity_description.value_fn(
             self.coordinator.data.machine_latest.get(self.machine_id)
+        )
+
+
+class MachineScoopSensor(MachineLatestSensor):
+    """When one monitor last saw its litter box scooped."""
+
+    @property
+    def native_value(self) -> Any:
+        return self.entity_description.value_fn(
+            self.coordinator.data.machine_last_scoop.get(self.machine_id)
         )
 
 
