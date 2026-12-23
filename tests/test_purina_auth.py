@@ -18,7 +18,12 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import (
     AiohttpClientMockResponse,
 )
 
-from custom_components.petivity.api import PetivityAuthError
+from custom_components.petivity.api import (
+    PetivityAuthError,
+    PetivityConnectionError,
+    PetivityMfaCodeError,
+    PetivityMfaRequired,
+)
 from custom_components.petivity.purina_auth import PurinaAuth
 
 AUTHORIZE = re.compile(r"auth\.purina\.com/authorize")
@@ -193,3 +198,186 @@ async def test_login_generates_key_off_the_event_loop(
     await _auth(hass).async_login()
     assert threads, "no key was generated"
     assert threading.main_thread().name not in threads
+
+
+# --- Purina's phone check after the password -------------------------------
+
+PHONE = re.compile(r"/u/mfa-phone-challenge")
+VOICE = re.compile(r"/u/mfa-voice-challenge")
+SMS = re.compile(r"/u/mfa-sms-challenge")
+PHONE_PAGE = """<html><head><title>Use your phone number to log in | Petivity</title></head><body>
+<form method="POST"><input type="hidden" name="state" value="s2">
+<button type="submit" name="action" value="default" hidden></button>
+<p>We will send a 6-digit code to the following phone number: XXXXXXXX1234</p>
+<input type="radio" name="type" value="sms" checked><input type="radio" name="type" value="voice">
+<button type="submit" name="action" value="default">Continue</button>
+<button type="submit" name="action" value="pick-authenticator">Try another method</button>
+</form></body></html>"""
+
+
+def _code_page(state: str) -> str:
+    return (
+        f'<html><body><form method="POST"><input type="hidden" name="state" value="{state}">'
+        '<input type="text" name="code" autocomplete="one-time-code">'
+        '<input type="checkbox" name="rememberBrowser" value="true">'
+        '<button type="submit" name="action" value="default">Continue</button></form></body></html>'
+    )
+
+
+def _mock_mfa_pages(aioclient_mock: AiohttpClientMocker, method: str = "voice") -> None:
+    aioclient_mock.get(AUTHORIZE, text=_page())
+    aioclient_mock.post(
+        IDENTIFIER,
+        status=302,
+        headers={"Location": "https://auth.purina.com/u/login/password?state=s1"},
+    )
+    aioclient_mock.get(PASSWORD, text=_page())
+    aioclient_mock.post(
+        PASSWORD,
+        status=302,
+        headers={"Location": "https://auth.purina.com/u/mfa-phone-challenge?state=s2"},
+    )
+    aioclient_mock.get(PHONE, text=PHONE_PAGE)
+    aioclient_mock.post(
+        PHONE,
+        status=302,
+        headers={"Location": f"https://auth.purina.com/u/mfa-{method}-challenge?state=s3"},
+    )
+    aioclient_mock.get(VOICE if method == "voice" else SMS, text=_code_page("s3"))
+
+
+def _posts(aioclient_mock: AiohttpClientMocker, pattern: str) -> list[str]:
+    return [
+        c[2].decode() for c in aioclient_mock.mock_calls if c[0] == "POST" and pattern in str(c[1])
+    ]
+
+
+async def test_mfa_voice_call_then_code(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    idt = _jwt(time.time() + 86400)
+    _mock_mfa_pages(aioclient_mock)
+    aioclient_mock.post(
+        VOICE,
+        status=302,
+        headers={"Location": "https://auth.purina.com/continue?state=s4"},
+    )
+    # One more hop before the callback, as Auth0 does after the code.
+    aioclient_mock.get(re.compile(r"/continue"), status=302, headers=CODE_REDIRECT)
+    aioclient_mock.post(TOKEN, json={"id_token": idt, "refresh_token": "rt-mfa"})
+    auth = _auth(hass)
+
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    assert not _posts(aioclient_mock, "mfa-phone-challenge")  # nothing sent yet
+
+    await auth.async_send_code("voice")
+    [ask] = _posts(aioclient_mock, "mfa-phone-challenge")
+    assert "type=voice" in ask and "state=s2" in ask and "action=default" in ask
+
+    await auth.async_verify_code(" 123 456 ")
+    [answer] = _posts(aioclient_mock, "mfa-voice-challenge")
+    assert "code=123456" in answer and "state=s3" in answer and "rememberBrowser=true" in answer
+    assert auth.id_token == idt
+    assert auth.refresh_token == "rt-mfa"
+    assert auth.dpop_key_pem is not None
+    token_call = next(c for c in aioclient_mock.mock_calls if "oauth/token" in str(c[1]))
+    assert token_call[2]["code"] == "THECODE"
+
+
+async def test_mfa_text_message(hass: HomeAssistant, aioclient_mock: AiohttpClientMocker) -> None:
+    _mock_mfa_pages(aioclient_mock, method="sms")
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    await auth.async_send_code("sms")
+    assert "type=sms" in _posts(aioclient_mock, "mfa-phone-challenge")[0]
+
+
+async def test_mfa_wrong_code_can_be_retried(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    idt = _jwt(time.time() + 86400)
+    _mock_mfa_pages(aioclient_mock)
+    aioclient_mock.post(
+        VOICE,
+        side_effect=_responses(
+            {"text": _code_page("s5")},  # wrong code: the code page again
+            {"status": 302, "headers": CODE_REDIRECT},
+        ),
+    )
+    aioclient_mock.post(TOKEN, json={"id_token": idt, "refresh_token": "rt"})
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    await auth.async_send_code("voice")
+    with pytest.raises(PetivityMfaCodeError):
+        await auth.async_verify_code("000000")
+    await auth.async_verify_code("123456")
+    assert "state=s5" in _posts(aioclient_mock, "mfa-voice-challenge")[1]
+    assert auth.id_token == idt
+
+
+async def test_background_sign_in_never_asks_for_a_code(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Outside the config flow the phone check means: ask the user to sign in again."""
+    _mock_mfa_pages(aioclient_mock)
+    auth = _auth(hass)
+    with pytest.raises(PetivityAuthError) as err:
+        await auth.async_id_token()
+    assert not isinstance(err.value, PetivityMfaRequired)
+    assert not _posts(aioclient_mock, "mfa-phone-challenge")
+    with pytest.raises(PetivityAuthError):
+        await auth.async_send_code("voice")  # nothing kept to continue
+
+
+async def test_mfa_method_not_offered(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    _mock_mfa_pages(aioclient_mock)
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    with pytest.raises(PetivityConnectionError):
+        await auth.async_send_code("carrier-pigeon")
+    auth.async_cancel_mfa()
+
+
+async def test_mfa_wrong_code_with_error_status_can_be_retried(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    """Auth0 may answer a wrong code with HTTP 400 and the code page again."""
+    idt = _jwt(time.time() + 86400)
+    _mock_mfa_pages(aioclient_mock)
+    aioclient_mock.post(
+        VOICE,
+        side_effect=_responses(
+            {"status": 400, "text": _code_page("s6")},
+            {"status": 302, "headers": CODE_REDIRECT},
+        ),
+    )
+    aioclient_mock.post(TOKEN, json={"id_token": idt, "refresh_token": "rt"})
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    await auth.async_send_code("voice")
+    with pytest.raises(PetivityMfaCodeError):
+        await auth.async_verify_code("000000")
+    await auth.async_verify_code("123456")
+    assert "state=s6" in _posts(aioclient_mock, "mfa-voice-challenge")[1]
+    assert auth.id_token == idt
+
+
+async def test_mfa_error_status_without_code_page_fails(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    _mock_mfa_pages(aioclient_mock)
+    aioclient_mock.post(VOICE, status=400, text="<html><body>Something went wrong</body></html>")
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    await auth.async_send_code("voice")
+    with pytest.raises(PetivityAuthError) as err:
+        await auth.async_verify_code("123456")
+    assert not isinstance(err.value, PetivityMfaCodeError)

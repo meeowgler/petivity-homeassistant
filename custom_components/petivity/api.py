@@ -137,6 +137,14 @@ class PetivityAuthError(PetivityError):
     """The session was rejected; the user must sign in again."""
 
 
+class PetivityMfaRequired(PetivityAuthError):
+    """Purina asks for a one-time code sent to the phone on the account."""
+
+
+class PetivityMfaCodeError(PetivityAuthError):
+    """Purina did not accept the one-time code."""
+
+
 class PetivityConnectionError(PetivityError):
     """The API could not be reached or returned an unexpected answer."""
 
