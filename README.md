@@ -54,6 +54,8 @@ The integration signs in the way the app does (Purina's hosted login), stores th
 
 > If your account uses **Sign in with Apple** or **Sign in with Google**, set a password on it first (in the Petivity app's account settings, or via "Forgot password" on the website), since this integration signs in with an email and password.
 
+> If Purina asks to confirm your identity with a code sent to your phone (its "Verify Your Identity" step), Home Assistant shows a second step after the password: choose a voice call or a text message, then enter the code. The session is then renewed on its own, so the code is only needed again if Home Assistant ever asks you to sign in again.
+
 ## Privacy
 
 Your email, password and the renewed session tokens are stored in Home Assistant's config entry, like any other integration credential, and the integration talks only to `auth.purina.com` (sign-in) and `api.petivity.com` (data). All of them are redacted from diagnostics downloads, which also replace every Petivity ID with an alias and redact names and serial numbers, so a diagnostics file attached to a public issue does not identify the account.
