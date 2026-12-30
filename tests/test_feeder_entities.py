@@ -154,7 +154,11 @@ async def test_feeder_entities(
     assert {k: _state(hass, "sensor", f"{FEEDER}_{k}").state for k in expected} == expected
     flags = {"connected": "on", "jam": "off", "tipped": "on", "battery_warning": "off"}
     assert {k: _state(hass, "binary_sensor", f"{FEEDER}_{k}").state for k in flags} == flags
-    device = dr.async_get(hass).async_get_device({(DOMAIN, FEEDER)})
+    [device] = [
+        device
+        for device in dr.async_entries_for_config_entry(dr.async_get(hass), config_entry.entry_id)
+        if (DOMAIN, FEEDER) in device.identifiers
+    ]
     assert (device.name, device.model, device.sw_version) == ("Snack Bar", "Smart Feeder", "3.1.6")
 
 
