@@ -1,4 +1,4 @@
-"""Visit events for Petivity."""
+"""Visit and scoop events for Petivity."""
 
 from __future__ import annotations
 
@@ -7,8 +7,6 @@ from typing import Any
 from homeassistant.components.event import EventEntity
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
-
-from homeassistant.util import dt as dt_util
 
 from .coordinator import PetivityConfigEntry, PetivityCoordinator, event_start
 from .entity import PetivityMachineEntity
@@ -22,18 +20,20 @@ async def async_setup_entry(
     entry: PetivityConfigEntry,
     async_add_entities: AddConfigEntryEntitiesCallback,
 ) -> None:
-    """Set up one visit event entity per monitor."""
+    """Set up one visit and one scoop event entity per monitor."""
     coordinator = entry.runtime_data
     async_add_entities(
-        PetivityVisitEvent(coordinator, machine_id) for machine_id in coordinator.data.machines
+        entity(coordinator, machine_id)
+        for machine_id in coordinator.data.machines
+        for entity in (PetivityVisitEvent, PetivityScoopEvent)
     )
 
 
 class PetivityVisitEvent(PetivityMachineEntity, EventEntity):
-    """Fires once for every new cat visit or scooping a monitor uploads."""
+    """Fires once for every new cat visit a monitor uploads."""
 
     _attr_translation_key = "visit"
-    _attr_event_types = [EVENT_VISIT, EVENT_SCOOP]
+    _attr_event_types = [EVENT_VISIT]
 
     def __init__(self, coordinator: PetivityCoordinator, machine_id: str) -> None:
         super().__init__(coordinator, machine_id, "visit")
@@ -53,29 +53,37 @@ class PetivityVisitEvent(PetivityMachineEntity, EventEntity):
             "started": started.isoformat() if started else None,
         }
 
-    def _scoop_attributes(self, event: dict[str, Any]) -> dict[str, Any]:
-        started = event_start(event)
-        return {
-            "duration_s": (event.get("normalisedClassification") or {}).get("visitDuration"),
-            "started": started.isoformat() if started else None,
-        }
+    @callback
+    def _handle_coordinator_update(self) -> None:
+        # Write state after each event so every visit in one poll is recorded,
+        # not just the last.
+        for event in self.coordinator.data.new_visits:
+            if (event.get("machine") or {}).get("id") == self.machine_id:
+                self._trigger_event(EVENT_VISIT, self._attributes(event))
+                self.async_write_ha_state()
+        super()._handle_coordinator_update()
+
+
+class PetivityScoopEvent(PetivityMachineEntity, EventEntity):
+    """Fires once for every new scooping a monitor uploads.
+
+    Apart from the visit event, so an automation on that one never takes a
+    scoop for a cat visit.
+    """
+
+    _attr_translation_key = "scoop"
+    _attr_event_types = [EVENT_SCOOP]
+
+    def __init__(self, coordinator: PetivityCoordinator, machine_id: str) -> None:
+        super().__init__(coordinator, machine_id, "scoop")
 
     @callback
     def _handle_coordinator_update(self) -> None:
-        data = self.coordinator.data
-        mine = [
-            (kind, event)
-            for kind, events in ((EVENT_VISIT, data.new_visits), (EVENT_SCOOP, data.new_scoops))
-            for event in events
-            if (event.get("machine") or {}).get("id") == self.machine_id
-        ]
-        # Oldest first across both kinds, so "visit after scoop" arrives in
-        # the order it happened.
-        mine.sort(key=lambda item: event_start(item[1]) or dt_util.utc_from_timestamp(0))
-        # Write state after each event so every one in a poll is recorded,
-        # not just the last.
-        for kind, event in mine:
-            attributes = self._attributes(event) if kind == EVENT_VISIT else self._scoop_attributes(event)
-            self._trigger_event(kind, attributes)
-            self.async_write_ha_state()
+        for event in self.coordinator.data.new_scoops:
+            if (event.get("machine") or {}).get("id") == self.machine_id:
+                started = event_start(event)
+                self._trigger_event(
+                    EVENT_SCOOP, {"started": started.isoformat() if started else None}
+                )
+                self.async_write_ha_state()
         super()._handle_coordinator_update()

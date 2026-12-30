@@ -51,6 +51,8 @@ class PetivityData:
     machine_today: dict[str, DailyCounts] = field(default_factory=dict)
     machine_latest: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     machine_last_scoop: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    # Start of the oldest event in each monitor's own latest events.
+    machine_window_start: dict[str, datetime | None] = field(default_factory=dict)
     new_visits: list[dict[str, Any]] = field(default_factory=list)
     new_scoops: list[dict[str, Any]] = field(default_factory=list)
 
@@ -112,6 +114,21 @@ def _newer(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any]
     return b
 
 
+def _window_start(machine: dict[str, Any]) -> datetime | None:
+    """Return when the oldest of a monitor's latest events started."""
+    starts = [event_start(event) for event in _recent(machine, bool)]
+    return min((start for start in starts if start is not None), default=None)
+
+
+def scrolled_out(started: datetime | None, window_start: datetime | None) -> bool:
+    """Return True if an event is older than the monitor's latest events.
+
+    A remembered scoop is only trusted then. Inside that window Petivity would
+    still list it, so a missing one was corrected to something else.
+    """
+    return started is not None and (window_start is None or started < window_start)
+
+
 class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
     """Poll the Petivity cloud."""
 
@@ -133,7 +150,9 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
         )
         self.client = client
         self.auth = auth
-        self._seen: set[str] | None = None
+        # Kept apart, so an event corrected from a scoop to a visit still fires.
+        self._seen_visits: set[str] | None = None
+        self._seen_scoops: set[str] | None = None
         # The newest scoop seen per monitor. The household query only looks
         # at a monitor's last few dozen events, so this keeps "last scooped"
         # from going blank once the scoop scrolls out of that window.
@@ -175,13 +194,20 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
                 for machine_id, machine in machines.items()
             },
             machine_last_scoop={
-                machine_id: _newer(
-                    next(iter(_recent(machine, is_scoop)), None),
-                    self._last_scoop.get(machine_id),
-                )
+                machine_id: next(iter(_recent(machine, is_scoop)), None)
                 for machine_id, machine in machines.items()
             },
+            machine_window_start={
+                machine_id: _window_start(machine) for machine_id, machine in machines.items()
+            },
         )
+        for machine_id, event in self._last_scoop.items():
+            if machine_id in machines and scrolled_out(
+                event_start(event), data.machine_window_start[machine_id]
+            ):
+                data.machine_last_scoop[machine_id] = _newer(
+                    data.machine_last_scoop[machine_id], event
+                )
 
         visits = [event for event in events if is_cat_visit(event)]
         scoops = [event for event in events if is_scoop(event)]
@@ -219,11 +245,11 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
         # New visits and scoops since the last poll, oldest first. The first
         # poll after startup only records what exists, so a restart does not
         # replay them.
-        ids = {event["id"] for event in (*visits, *scoops)}
-        if self._seen is not None:
-            data.new_visits = [event for event in reversed(visits) if event["id"] not in self._seen]
-            data.new_scoops = [event for event in reversed(scoops) if event["id"] not in self._seen]
-        self._seen = ids
+        if self._seen_visits is not None and self._seen_scoops is not None:
+            data.new_visits = [e for e in reversed(visits) if e["id"] not in self._seen_visits]
+            data.new_scoops = [e for e in reversed(scoops) if e["id"] not in self._seen_scoops]
+        self._seen_visits = {event["id"] for event in visits}
+        self._seen_scoops = {event["id"] for event in scoops}
         return data
 
     def _persist_session(self) -> None:

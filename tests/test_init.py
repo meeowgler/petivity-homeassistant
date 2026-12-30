@@ -7,13 +7,15 @@ from unittest.mock import MagicMock, patch
 import aiohttp
 from freezegun.api import FrozenDateTimeFactory
 from homeassistant.config_entries import ConfigEntryState
-from homeassistant.core import HomeAssistant
+from homeassistant.core import HomeAssistant, State
 from homeassistant.helpers import aiohttp_client
 from homeassistant.helpers import entity_registry as er
+import pytest
 from pytest_homeassistant_custom_component.common import (
     MockConfigEntry,
     async_capture_events,
     async_fire_time_changed,
+    mock_restore_cache_with_extra_data,
 )
 
 from custom_components.petivity.api import PetivityAuthError
@@ -229,30 +231,103 @@ async def test_scoop_event_fires_only_for_new_scoops(
     mock_client.async_get_events.return_value = [old]
     await _setup(hass, config_entry)
 
-    event_a = _entity(hass, "event", f"{MACHINE_A}_visit")
+    scoop_a = _entity(hass, "event", f"{MACHINE_A}_scoop")
+    visit_a = _entity(hass, "event", f"{MACHINE_A}_visit")
     # Existing scoops are recorded, not replayed.
-    assert hass.states.get(event_a).state == "unknown"
-    assert "scoop" in hass.states.get(event_a).attributes["event_types"]
+    assert hass.states.get(scoop_a).state == "unknown"
+    assert hass.states.get(visit_a).attributes["event_types"] == ["visit"]
     changes = async_capture_events(hass, "state_changed")
 
-    new_scoop = scoop("s1", "2026-09-27T15:00:00", MACHINE_A)
-    after = visit("v1", "2026-09-27T15:10:00", MACHINE_A, CAT_TOM)
-    other = scoop("s2", "2026-09-27T15:05:00", MACHINE_B)
-    mock_client.async_get_events.return_value = [after, other, new_scoop, old]
+    mock_client.async_get_events.return_value = [
+        scoop("s3", "2026-09-27T15:10:00", MACHINE_A),
+        scoop("s2", "2026-09-27T15:05:00", MACHINE_B),
+        scoop("s1", "2026-09-27T15:00:00", MACHINE_A),
+        old,
+    ]
     freezer.tick(SCAN_INTERVAL)
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
 
-    fired = [
-        (c.data["new_state"].attributes["event_type"], c.data["new_state"].attributes["started"])
+    started = [
+        c.data["new_state"].attributes["started"]
         for c in changes
-        if c.data["entity_id"] == event_a and c.data["new_state"].attributes.get("event_type")
+        if c.data["entity_id"] == scoop_a and c.data["new_state"].attributes.get("event_type")
     ]
-    # Oldest first across both kinds; monitor B's scoop does not fire here.
-    assert fired == [
-        ("scoop", "2026-09-27T15:00:00+00:00"),
-        ("visit", "2026-09-27T15:10:00+00:00"),
-    ]
+    # Oldest first; monitor B's scoop does not fire here.
+    assert started == ["2026-09-27T15:00:00+00:00", "2026-09-27T15:10:00+00:00"]
+    # The visit event stays out of it.
+    assert hass.states.get(visit_a).state == "unknown"
+
+
+async def test_scoop_corrected_to_a_visit(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    """The visit still fires, and Last scooped goes back to the real scoop."""
+    freezer.move_to(NOW)
+    await hass.config.async_set_time_zone("UTC")
+    real = scoop("s1", "2026-09-27T07:00:00", MACHINE_A)
+    wrong = scoop("x1", "2026-09-27T08:00:00", MACHINE_A)
+    mock_client.async_get_household.return_value = household(
+        events_by_machine={MACHINE_A: [wrong, real]}
+    )
+    mock_client.async_get_events.return_value = [wrong, real]
+    await _setup(hass, config_entry)
+    last_scooped = _entity(hass, "sensor", f"{MACHINE_A}_last_scooped")
+    assert hass.states.get(last_scooped).state == "2026-09-27T08:00:00+00:00"
+
+    fixed = visit("x1", "2026-09-27T08:00:00", MACHINE_A, CAT_TOM)
+    mock_client.async_get_household.return_value = household(
+        events_by_machine={MACHINE_A: [fixed, real]}
+    )
+    mock_client.async_get_events.return_value = [fixed, real]
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert hass.states.get(last_scooped).state == "2026-09-27T07:00:00+00:00"
+    visit_event = hass.states.get(_entity(hass, "event", f"{MACHINE_A}_visit"))
+    assert visit_event.attributes["event_type"] == "visit"
+
+
+@pytest.mark.parametrize(
+    ("oldest_listed", "expected"),
+    [
+        ("2026-09-26T10:00:00", "2026-09-20T09:00:00+00:00"),  # scrolled out: remembered
+        ("2026-09-19T10:00:00", "unknown"),  # would be listed: it was corrected
+    ],
+)
+async def test_last_scooped_is_kept_across_restarts(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+    oldest_listed: str,
+    expected: str,
+) -> None:
+    freezer.move_to(NOW)
+    await hass.config.async_set_time_zone("UTC")
+    entity_id = "sensor.office_last_scooped"
+    stored = "2026-09-20T09:00:00+00:00"
+    mock_restore_cache_with_extra_data(
+        hass,
+        [
+            (
+                State(entity_id, stored),
+                {
+                    "native_value": {"__type": "<class 'datetime.datetime'>", "isoformat": stored},
+                    "native_unit_of_measurement": None,
+                },
+            )
+        ],
+    )
+    mock_client.async_get_household.return_value = household(
+        events_by_machine={MACHINE_A: [visit("a1", oldest_listed, MACHINE_A, CAT_TOM)]}
+    )
+    await _setup(hass, config_entry)
+    assert _entity(hass, "sensor", f"{MACHINE_A}_last_scooped") == entity_id
+    assert hass.states.get(entity_id).state == expected
 
 
 async def test_renewed_session_is_saved(

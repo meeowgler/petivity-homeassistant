@@ -60,7 +60,13 @@
       "visit": {
         "name": "Visit",
         "state_attributes": {
-          "event_type": { "state": { "visit": "Cat visit", "scoop": "Litter scooped" } }
+          "event_type": { "state": { "visit": "Cat visit" } }
+        }
+      },
+      "scoop": {
+        "name": "Scoop",
+        "state_attributes": {
+          "event_type": { "state": { "scoop": "Litter scooped" } }
         }
       }
     },

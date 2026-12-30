@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from homeassistant.components.sensor import (
+    RestoreSensor,
     SensorDeviceClass,
     SensorEntity,
     SensorEntityDescription,
@@ -23,7 +25,13 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
-from .coordinator import DailyCounts, PetivityConfigEntry, PetivityCoordinator, parse_time
+from .coordinator import (
+    DailyCounts,
+    PetivityConfigEntry,
+    PetivityCoordinator,
+    parse_time,
+    scrolled_out,
+)
 from .entity import PetivityCatEntity, PetivityMachineEntity
 
 ELIMINATION_TYPES = ["urination", "defecation", "combo", "none"]
@@ -252,14 +260,26 @@ class MachineLatestSensor(PetivityMachineEntity, SensorEntity):
         )
 
 
-class MachineScoopSensor(MachineLatestSensor):
-    """When one monitor last saw its litter box scooped."""
+class MachineScoopSensor(MachineLatestSensor, RestoreSensor):
+    """When one monitor last saw its litter box scooped, kept across restarts."""
+
+    _restored: datetime | None = None
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        last = await self.async_get_last_sensor_data()
+        if last is not None and isinstance(last.native_value, datetime):
+            self._restored = last.native_value
 
     @property
     def native_value(self) -> Any:
-        return self.entity_description.value_fn(
-            self.coordinator.data.machine_last_scoop.get(self.machine_id)
-        )
+        data = self.coordinator.data
+        value = self.entity_description.value_fn(data.machine_last_scoop.get(self.machine_id))
+        if value is None and scrolled_out(
+            self._restored, data.machine_window_start.get(self.machine_id)
+        ):
+            return self._restored
+        return value
 
 
 class CatCountSensor(PetivityCatEntity, SensorEntity):
