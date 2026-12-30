@@ -60,7 +60,7 @@
       "visit": {
         "name": "Visit",
         "state_attributes": {
-          "event_type": { "state": { "visit": "Cat visit" } }
+          "event_type": { "state": { "visit": "Cat visit", "scoop": "Litter scooped" } }
         }
       }
     },
@@ -87,7 +87,8 @@
           "none": "No elimination"
         }
       },
-      "last_visit_duration": { "name": "Last visit duration" }
+      "last_visit_duration": { "name": "Last visit duration" },
+      "last_scooped": { "name": "Last scooped" }
     }
   }
 }

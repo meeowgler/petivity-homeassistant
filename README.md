@@ -20,10 +20,11 @@ The monitor has no local interface. It sleeps with Wi-Fi off, wakes after a visi
 | Battery warning | Petivity's own low-battery flag |
 | Last upload | When the monitor last reached Petivity; a good "is it alive" check |
 | Visits today, Urinations today, Defecations today | All cats, since local midnight |
-| Last visit | Most recent cat visit today |
+| Last visit | Most recent cat visit, kept across midnight |
+| Last scooped | When Petivity last classified an event on this monitor as the litter being scooped (`isScooping`). Unknown until a scoop has been seen; kept in memory afterwards, so it can go unknown again after a restart if no recent scoop is in the monitor's latest events |
 | Power mode, Wi-Fi signal, Upload warning, Firmware update available | Diagnostic |
 | Sensor firmware, Wi-Fi firmware | Diagnostic, disabled by default |
-| Visit (event) | Fires once per new cat visit, with `cat`, `visit_type`, `weight_kg`, `duration_s` and `started`. Visits already there when Home Assistant starts do not fire again |
+| Visit (event) | Fires once per new cat visit (`visit`, with `cat`, `visit_type`, `weight_kg`, `duration_s` and `started`) and once per new scooping (`scoop`, with `duration_s` and `started`). Events already there when Home Assistant starts do not fire again |
 
 **One device per cat**, named "Petivity <cat>" so its entities do not collide with the same cat in other pet integrations
 

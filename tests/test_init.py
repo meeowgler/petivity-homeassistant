@@ -19,7 +19,7 @@ from pytest_homeassistant_custom_component.common import (
 from custom_components.petivity.api import PetivityAuthError
 from custom_components.petivity.const import CONF_ID_TOKEN, SCAN_INTERVAL
 
-from .conftest import CAT_TOM, CAT_ZOE, MACHINE_A, MACHINE_B, household, visit
+from .conftest import CAT_TOM, CAT_ZOE, MACHINE_A, MACHINE_B, household, scoop, visit
 
 NOW = "2026-09-27T16:00:00+00:00"
 
@@ -165,6 +165,94 @@ async def test_visit_event_fires_only_for_new_visits(
     async_fire_time_changed(hass)
     await hass.async_block_till_done()
     assert not [c for c in changes if c.data["entity_id"] == event_a]
+
+
+async def test_last_scooped(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    freezer.move_to(NOW)
+    await hass.config.async_set_time_zone("UTC")
+    # Monitor A was scooped yesterday (only the household query sees it);
+    # monitor B never. A scoop is not a cat visit and is not counted as one.
+    mock_client.async_get_household.return_value = household(
+        events_by_machine={
+            MACHINE_A: [
+                visit("a1", "2026-09-27T10:00:00", MACHINE_A, CAT_TOM),
+                scoop("s1", "2026-09-26T21:00:00", MACHINE_A),
+            ],
+        }
+    )
+    mock_client.async_get_events.return_value = [
+        visit("a1", "2026-09-27T10:00:00", MACHINE_A, CAT_TOM),
+    ]
+    await _setup(hass, config_entry)
+
+    def state(key: str) -> str:
+        return hass.states.get(_entity(hass, "sensor", key)).state
+
+    assert state(f"{MACHINE_A}_last_scooped") == "2026-09-26T21:00:00+00:00"
+    assert state(f"{MACHINE_B}_last_scooped") == "unknown"
+    assert state(f"{MACHINE_A}_visits_today") == "1"
+    assert state(f"{MACHINE_A}_last_visit") == "2026-09-27T10:00:00+00:00"
+
+    # A newer scoop in today's fetch wins, and sticks once the household
+    # query's window no longer shows any scoop.
+    mock_client.async_get_events.return_value = [
+        scoop("s2", "2026-09-27T15:00:00", MACHINE_A),
+        visit("a1", "2026-09-27T10:00:00", MACHINE_A, CAT_TOM),
+    ]
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert state(f"{MACHINE_A}_last_scooped") == "2026-09-27T15:00:00+00:00"
+
+    mock_client.async_get_household.return_value = household()
+    mock_client.async_get_events.return_value = []
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+    assert state(f"{MACHINE_A}_last_scooped") == "2026-09-27T15:00:00+00:00"
+
+
+async def test_scoop_event_fires_only_for_new_scoops(
+    hass: HomeAssistant,
+    freezer: FrozenDateTimeFactory,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    freezer.move_to(NOW)
+    await hass.config.async_set_time_zone("UTC")
+    old = scoop("s0", "2026-09-27T08:00:00", MACHINE_A)
+    mock_client.async_get_events.return_value = [old]
+    await _setup(hass, config_entry)
+
+    event_a = _entity(hass, "event", f"{MACHINE_A}_visit")
+    # Existing scoops are recorded, not replayed.
+    assert hass.states.get(event_a).state == "unknown"
+    assert "scoop" in hass.states.get(event_a).attributes["event_types"]
+    changes = async_capture_events(hass, "state_changed")
+
+    new_scoop = scoop("s1", "2026-09-27T15:00:00", MACHINE_A)
+    after = visit("v1", "2026-09-27T15:10:00", MACHINE_A, CAT_TOM)
+    other = scoop("s2", "2026-09-27T15:05:00", MACHINE_B)
+    mock_client.async_get_events.return_value = [after, other, new_scoop, old]
+    freezer.tick(SCAN_INTERVAL)
+    async_fire_time_changed(hass)
+    await hass.async_block_till_done()
+
+    fired = [
+        (c.data["new_state"].attributes["event_type"], c.data["new_state"].attributes["started"])
+        for c in changes
+        if c.data["entity_id"] == event_a and c.data["new_state"].attributes.get("event_type")
+    ]
+    # Oldest first across both kinds; monitor B's scoop does not fire here.
+    assert fired == [
+        ("scoop", "2026-09-27T15:00:00+00:00"),
+        ("visit", "2026-09-27T15:10:00+00:00"),
+    ]
 
 
 async def test_renewed_session_is_saved(

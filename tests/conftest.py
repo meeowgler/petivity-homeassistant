@@ -95,6 +95,13 @@ def visit(
     }
 
 
+def scoop(event_id: str, start: str, machine: str) -> dict[str, Any]:
+    """Build a scooping event: no cat, flagged ``isScooping``."""
+    event = visit(event_id, start, machine, None, elim=None, grams=None, is_cat=False)
+    event["normalisedClassification"]["isScooping"] = True
+    return event
+
+
 def household(
     events_by_cat: dict[str, list[dict[str, Any]]] | None = None,
     events_by_machine: dict[str, list[dict[str, Any]]] | None = None,

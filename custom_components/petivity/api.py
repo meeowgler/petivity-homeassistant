@@ -76,9 +76,11 @@ query PetivityHousehold($jwt: String!) {
         hardwareRevision
         wifiRssi
         isFrozen
-        # A monitor's own newest events, so its last visit survives midnight.
+        # A monitor's own newest events, so its last visit and last scoop
+        # survive midnight. Wide enough that a scoop is still in view after
+        # a busy day of visits.
         latestEvents: events(
-          first: 10
+          first: 50
           sort: START_TIME_DESC
           filters: { excludeFalseTriggerClassifications: true }
         ) {

@@ -50,7 +50,9 @@ class PetivityData:
     cat_today: dict[str, DailyCounts] = field(default_factory=dict)
     machine_today: dict[str, DailyCounts] = field(default_factory=dict)
     machine_latest: dict[str, dict[str, Any] | None] = field(default_factory=dict)
+    machine_last_scoop: dict[str, dict[str, Any] | None] = field(default_factory=dict)
     new_visits: list[dict[str, Any]] = field(default_factory=list)
+    new_scoops: list[dict[str, Any]] = field(default_factory=list)
 
 
 def _add(counts: DailyCounts, cls: dict[str, Any]) -> None:
@@ -80,15 +82,34 @@ def is_cat_visit(event: dict[str, Any] | None) -> bool:
     return bool(cls.get("isCat")) and not cls.get("isMaintenance") and not cls.get("isScooping")
 
 
+def is_scoop(event: dict[str, Any] | None) -> bool:
+    """Return True for an event Petivity classifies as the litter being scooped."""
+    cls = (event or {}).get("normalisedClassification") or {}
+    return bool(cls.get("isScooping"))
+
+
 def _is_weighed(event: dict[str, Any]) -> bool:
     cls = event.get("normalisedClassification") or {}
     return cls.get("catWeight") is not None and not cls.get("isWeightOutlier")
 
 
-def _recent(owner: dict[str, Any]) -> list[dict[str, Any]]:
-    """Return a cat's or a monitor's most recent real visits, newest first."""
+def _recent(owner: dict[str, Any], matches=is_cat_visit) -> list[dict[str, Any]]:
+    """Return a cat's or a monitor's most recent matching events, newest first.
+
+    Real cat visits by default; pass ``is_scoop`` for scooping events.
+    """
     edges = (owner.get("latestEvents") or {}).get("edges") or []
-    return [edge["node"] for edge in edges if is_cat_visit(edge.get("node"))]
+    return [edge["node"] for edge in edges if matches(edge.get("node"))]
+
+
+def _newer(a: dict[str, Any] | None, b: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Return whichever event started later (``a`` on a tie); either may be None."""
+    a_start, b_start = event_start(a), event_start(b)
+    if a_start is None:
+        return b if b_start is not None else (a or b)
+    if b_start is None or a_start >= b_start:
+        return a
+    return b
 
 
 class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
@@ -113,6 +134,10 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
         self.client = client
         self.auth = auth
         self._seen: set[str] | None = None
+        # The newest scoop seen per monitor. The household query only looks
+        # at a monitor's last few dozen events, so this keeps "last scooped"
+        # from going blank once the scoop scrolls out of that window.
+        self._last_scoop: dict[str, dict[str, Any]] = {}
 
     async def _async_update_data(self) -> PetivityData:
         midnight = dt_util.start_of_local_day()
@@ -149,9 +174,17 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
                 machine_id: next(iter(_recent(machine)), None)
                 for machine_id, machine in machines.items()
             },
+            machine_last_scoop={
+                machine_id: _newer(
+                    next(iter(_recent(machine, is_scoop)), None),
+                    self._last_scoop.get(machine_id),
+                )
+                for machine_id, machine in machines.items()
+            },
         )
 
         visits = [event for event in events if is_cat_visit(event)]
+        scoops = [event for event in events if is_scoop(event)]
 
         # Events arrive newest first. A visit fetched here can be newer than the
         # household query's latest events, so keep whichever is newer.
@@ -170,11 +203,26 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
             if cat_id in data.cat_today:
                 _add(data.cat_today[cat_id], cls)
 
-        # New visits since the last poll, oldest first. The first poll after
-        # startup only records what exists, so a restart does not replay them.
-        ids = {event["id"] for event in visits}
+        # A scoop fetched here can be newer than the household query's.
+        for event in scoops:
+            machine_id = (event.get("machine") or {}).get("id")
+            if machine_id in data.machine_last_scoop:
+                data.machine_last_scoop[machine_id] = _newer(
+                    data.machine_last_scoop[machine_id], event
+                )
+        self._last_scoop = {
+            machine_id: event
+            for machine_id, event in data.machine_last_scoop.items()
+            if event is not None
+        }
+
+        # New visits and scoops since the last poll, oldest first. The first
+        # poll after startup only records what exists, so a restart does not
+        # replay them.
+        ids = {event["id"] for event in (*visits, *scoops)}
         if self._seen is not None:
             data.new_visits = [event for event in reversed(visits) if event["id"] not in self._seen]
+            data.new_scoops = [event for event in reversed(scoops) if event["id"] not in self._seen]
         self._seen = ids
         return data
 
