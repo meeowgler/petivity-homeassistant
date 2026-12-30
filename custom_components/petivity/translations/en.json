@@ -98,7 +98,9 @@
     "binary_sensor": {
       "battery_warning": { "name": "Battery warning" },
       "upload_warning": { "name": "Upload warning" },
-      "firmware_update": { "name": "Firmware update available" }
+      "firmware_update": { "name": "Firmware update available" },
+      "jam": { "name": "Jammed" },
+      "tipped": { "name": "Tipped over" }
     },
     "sensor": {
       "last_upload": { "name": "Last upload" },
@@ -119,7 +121,14 @@
         }
       },
       "last_visit_duration": { "name": "Last visit duration" },
-      "last_scooped": { "name": "Last scooped" }
+      "last_scooped": { "name": "Last scooped" },
+      "kibble": { "name": "Kibble" },
+      "next_dispense": { "name": "Next dispense" },
+      "last_dispense": { "name": "Last dispense" },
+      "last_dispense_weight": { "name": "Last dispense weight" },
+      "last_meal": { "name": "Last meal" },
+      "last_meal_amount": { "name": "Last meal amount" },
+      "eaten_today": { "name": "Eaten today" }
     }
   }
 }

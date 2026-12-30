@@ -35,6 +35,26 @@ The monitor has no local interface. It sleeps with Wi-Fi off, wakes after a visi
 | Last visit, Last visit type, Last visit duration | Type is urination, defecation, both, or no elimination |
 | Visits today, Urinations today, Defecations today | Since local midnight |
 
+With a Smart Feeder, each cat also gets:
+
+| Entity | Notes |
+|---|---|
+| Last meal, Last meal amount | The amount is unknown when cats ate together, because Petivity then only reports a total |
+| Eaten today | Since local midnight |
+
+**One device per Smart Feeder** (new in the 0.5.0 test versions)
+
+| Entity | Notes |
+|---|---|
+| Kibble | How full the feeder is, as Petivity reports it (for example `LOW`) |
+| Next dispense | From the feeder's schedule. Its times carry no time zone, so Home Assistant's is used |
+| Last dispense, Last dispense weight | The last scheduled dispense that worked, kept across midnight and restarts |
+| Jammed, Tipped over, Battery warning | |
+| Battery | Unknown on wall power without batteries |
+| Connectivity, Power mode, Wi-Fi signal | Diagnostic |
+
+If you add your first feeder later, reload the integration so it looks for one.
+
 **Cat attribution depends on your labels.** Petivity only credits a visit to a cat once it has been identified, either automatically or by you labeling it in the app. Unlabeled visits still count on the monitor, but not on any cat.
 
 ## Installation
@@ -71,7 +91,7 @@ The integration keeps this session renewed, but Petivity ends it after about a m
 
 ## Smart Feeder
 
-There are no feeder entities yet. If your account has a Petivity Smart Feeder, the diagnostics download (**Settings → Devices & services → Purina Petivity → ⋮ → Download diagnostics**) includes what Petivity reports about it: status, schedule, dispenses and meals. Names, serial numbers and Petivity IDs are removed. Posting that file in an issue helps to build the entities.
+The feeder entities are new and were built without a feeder at hand. If something looks wrong, the diagnostics download (**Settings → Devices & services → Purina Petivity → ⋮ → Download diagnostics**) includes what Petivity reports about it: status, schedule, dispenses and meals. Names, serial numbers and Petivity IDs are removed. Post that file in an issue.
 
 ## Privacy
 

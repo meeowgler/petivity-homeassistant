@@ -37,11 +37,14 @@ TO_REDACT = {
     "name",
 }
 
+_IN_REPORT = {"feeders", "feeder_last_dispense", "cat_last_meal"}
+
 
 def _aliases(data: PetivityData) -> dict[str, str]:
     aliases = {data.household_id: "household"}
     aliases.update({mid: f"monitor_{i}" for i, mid in enumerate(data.machines, 1)})
     aliases.update({cid: f"cat_{i}" for i, cid in enumerate(data.cats, 1)})
+    aliases.update({fid: f"feeder_{i}" for i, fid in enumerate(data.feeders or {}, 1)})
     return aliases
 
 
@@ -151,9 +154,11 @@ async def async_get_config_entry_diagnostics(
     data = coordinator.data
     aliases = _aliases(data)
     feeder = await coordinator.client.async_get_feeder_report()
+    # The report below has the feeders in full, with their texts scrubbed too.
+    shown = {key: value for key, value in asdict(data).items() if key not in _IN_REPORT}
     names = _names(feeder) | _names(data.machines) | _names(data.cats)
     return {
         "entry": anonymize(dict(entry.data), aliases),
-        "data": anonymize(asdict(data), aliases),
+        "data": anonymize(shown, aliases),
         "feeder": _scrub_all(anonymize(feeder, aliases), names, aliases),
     }

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 import logging
 from typing import Any
 
@@ -26,6 +26,13 @@ from .cookie_auth import CookieAuth
 from .purina_auth import PurinaAuth
 
 _LOGGER = logging.getLogger(__name__)
+
+_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+# After this many failed feeder requests in a row, skip some polls. A query
+# Petivity refuses also makes the client renew its token, every time.
+_FEEDER_FAILURES = 3
+_FEEDER_SKIPPED_POLLS = 5
 
 type PetivityConfigEntry = ConfigEntry[PetivityCoordinator]
 
@@ -56,6 +63,11 @@ class PetivityData:
     machine_window_start: dict[str, datetime | None] = field(default_factory=dict)
     new_visits: list[dict[str, Any]] = field(default_factory=list)
     new_scoops: list[dict[str, Any]] = field(default_factory=list)
+    # Smart Feeders: empty without one, None while Petivity does not answer.
+    feeders: dict[str, dict[str, Any]] | None = None
+    feeder_last_dispense: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cat_last_meal: dict[str, dict[str, Any]] = field(default_factory=dict)
+    cat_eaten_today: dict[str, float] = field(default_factory=dict)
 
 
 def _add(counts: DailyCounts, cls: dict[str, Any]) -> None:
@@ -130,6 +142,63 @@ def scrolled_out(started: datetime | None, window_start: datetime | None) -> boo
     return started is not None and (window_start is None or started < window_start)
 
 
+def _nodes(connection: dict[str, Any] | None) -> list[dict[str, Any]]:
+    return [e["node"] for e in (connection or {}).get("edges") or [] if e.get("node")]
+
+
+def last_dispense(feeder: dict[str, Any]) -> dict[str, Any] | None:
+    """Return the feeder's newest successful dispense of today, if any."""
+    done = [
+        dispense
+        for slot in feeder.get("todaysSchedule") or []
+        if (dispense := slot.get("dispense"))
+        and dispense.get("status") == "SUCCESS"
+        and parse_time(dispense.get("dispensedAt"))
+    ]
+    return max(done, key=lambda d: parse_time(d["dispensedAt"]), default=None)
+
+
+def next_dispense(feeder: dict[str, Any], now: datetime) -> datetime | None:
+    """Return when the schedule feeds next. Its times are local, without an offset."""
+    schedule = feeder.get("schedule") or {}
+    if not schedule.get("enabled"):
+        return None
+    local = dt_util.as_local(now)
+    upcoming = []
+    for entry in schedule.get("entries") or []:
+        at = dt_util.parse_time(entry.get("dispenseTime") or "")
+        if at is None or not entry.get("enabled"):
+            continue
+        for ahead in range(8):
+            day = local.date() + timedelta(days=ahead)
+            if _WEEKDAYS[day.weekday()] != (entry.get("dayOfWeek") or "").lower():
+                continue
+            when = datetime.combine(day, at, tzinfo=local.tzinfo)
+            if when > local:
+                upcoming.append(when)
+    return min(upcoming, default=None)
+
+
+def last_meals(meals: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    """Return each cat's latest meal. ``meals`` is newest first."""
+    latest: dict[str, dict[str, Any]] = {}
+    for meal in meals:
+        for eaten in (meal.get("normalisedClassifications") or {}).get(
+            "individualConsumptions"
+        ) or []:
+            if eaten.get("isCat") and (cat_id := eaten.get("catId")):
+                latest.setdefault(cat_id, meal)
+    return latest
+
+
+def eaten_on(cat: dict[str, Any], day: date) -> float | None:
+    """Return the grams a cat ate on a local day."""
+    for node in _nodes(cat.get("aggregatedConsumption")):
+        if node.get("date") == day.isoformat():
+            return node.get("consumptionAmountGrams")
+    return None
+
+
 class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
     """Poll the Petivity cloud."""
 
@@ -158,6 +227,14 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
         # at a monitor's last few dozen events, so this keeps "last scooped"
         # from going blank once the scoop scrolls out of that window.
         self._last_scoop: dict[str, dict[str, Any]] = {}
+        # Most accounts have no feeder, so one clear "none" ends the asking
+        # until the next restart or reload.
+        self._ask_feeders = True
+        self._had_feeder = False
+        self._feeder_failures = 0
+        self._feeder_skip = 0
+        # Petivity only lists today's dispenses, so keep the last one.
+        self._last_dispense: dict[str, dict[str, Any]] = {}
 
     async def _async_update_data(self) -> PetivityData:
         midnight = dt_util.start_of_local_day()
@@ -168,6 +245,7 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
             events = await self.client.async_get_events(
                 midnight - EVENT_LOOKBACK, dt_util.utcnow()
             )
+            feeding = await self._async_get_feeding()
         except PetivityAuthError as err:
             raise ConfigEntryAuthFailed(str(err)) from err
         except PetivityError as err:
@@ -251,7 +329,50 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
             data.new_scoops = [e for e in reversed(scoops) if e["id"] not in self._seen_scoops]
         self._seen_visits = {event["id"] for event in visits}
         self._seen_scoops = {event["id"] for event in scoops}
+        if feeding is not None:
+            self._add_feeding(data, feeding)
         return data
+
+    async def _async_get_feeding(self) -> dict[str, Any] | None:
+        """Ask about Smart Feeders. A failure must not take the monitors down."""
+        if not self._ask_feeders:
+            return {}
+        if self._feeder_skip:
+            self._feeder_skip -= 1
+            return None
+        try:
+            feeding = await self.client.async_get_feeding(dt_util.utcnow(), dt_util.now().date())
+        except PetivityAuthError:
+            raise
+        except PetivityError as err:
+            self._feeder_failures += 1
+            if self._feeder_failures >= _FEEDER_FAILURES:
+                self._feeder_skip = _FEEDER_SKIPPED_POLLS
+            _LOGGER.log(
+                logging.WARNING if self._had_feeder and self._feeder_failures == 1 else logging.DEBUG,
+                "Could not read the Smart Feeder: %s",
+                err,
+            )
+            return None
+        if self._had_feeder and self._feeder_failures:
+            _LOGGER.info("The Smart Feeder can be read again")
+        self._feeder_failures = 0
+        self._had_feeder = self._had_feeder or bool(feeding["feeders"])
+        self._ask_feeders = self._had_feeder
+        return feeding
+
+    def _add_feeding(self, data: PetivityData, feeding: dict[str, Any]) -> None:
+        """Fill in the feeders and what the cats ate."""
+        data.feeders = {feeder["id"]: feeder for feeder in feeding.get("feeders") or []}
+        for feeder_id, feeder in data.feeders.items():
+            if dispense := last_dispense(feeder):
+                self._last_dispense[feeder_id] = dispense
+        data.feeder_last_dispense = dict(self._last_dispense)
+        data.cat_last_meal = last_meals(_nodes(feeding.get("consumptionEvents")))
+        today = dt_util.now().date()
+        for cat in feeding.get("cats") or []:
+            if (grams := eaten_on(cat, today)) is not None:
+                data.cat_eaten_today[cat["id"]] = grams
 
     def _persist_session(self) -> None:
         """Save the renewed token and rotating refresh token across restarts."""

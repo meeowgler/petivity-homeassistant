@@ -92,6 +92,22 @@ async def test_feeder_without_a_monitor_is_anonymous(
     home = household()
     home["machines"] = []
     mock_client.async_get_household.return_value = home
+    mock_client.async_get_feeding.return_value = {
+        "feeders": [{
+            "id": FEEDER_ID, "name": "Snack Bar", "kibbleStatus": "LOW_KIBBLE",
+            "todaysSchedule": [{"dispense": {
+                "id": "RGlzcDox", "status": "SUCCESS", "dispensedAt": "2026-12-01T08:00:00"
+            }}],
+        }],
+        "consumptionEvents": {"edges": [{"node": {
+            "id": "TWVhbDox", "startTime": "2026-12-01T08:05:00+00:00",
+            "normalisedClassifications": {
+                "individualConsumptions": [{"isCat": True, "catId": CAT_TOM}],
+                "totalConsumptionAmount": 5,
+            },
+        }}]},
+        "cats": [],
+    }
     mock_client.async_get_feeder_report.return_value = {
         "feeders": {"feeders": [{
             "id": FEEDER_ID, "name": "Snack Bar", "sn": "FD123", "associatedCat": {"id": CAT_TOM},
@@ -112,10 +128,12 @@ async def test_feeder_without_a_monitor_is_anonymous(
     diag = await async_get_config_entry_diagnostics(hass, config_entry)
     text = json.dumps(diag)
     for secret in (
-        FEEDER_ID, "FD123", CAT_TOM, "Q29uczox", "Tom", "Snack", "aa:bb", "987654"
+        FEEDER_ID, "FD123", CAT_TOM, "Q29uczox", "Tom", "Snack", "aa:bb", "987654",
+        "RGlzcDox", "TWVhbDox",
     ):
         assert secret not in text, secret
     [feeder] = diag["feeder"]["feeders"]["feeders"]
+    assert feeder["id"] == "feeder_1"
     assert feeder["associatedCat"]["id"] == "cat_1"
     # What helps to build entities stays readable.
     assert feeder["kibbleStatus"] == "LOW_KIBBLE"

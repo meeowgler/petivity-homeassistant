@@ -23,16 +23,24 @@ from homeassistant.const import (
 )
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_system import US_CUSTOMARY_SYSTEM
 
 from .coordinator import (
     DailyCounts,
     PetivityConfigEntry,
     PetivityCoordinator,
+    next_dispense,
     parse_time,
     scrolled_out,
 )
-from .entity import PetivityCatEntity, PetivityMachineEntity
+from .entity import (
+    PetivityCatEntity,
+    PetivityCatMealEntity,
+    PetivityFeederEntity,
+    PetivityMachineEntity,
+    add_with_feeder,
+)
 
 ELIMINATION_TYPES = ["urination", "defecation", "combo", "none"]
 
@@ -63,9 +71,23 @@ def _elim(event: dict[str, Any] | None) -> str | None:
     return elim if elim in ELIMINATION_TYPES else None
 
 
+def _feeder_battery(feeder: dict[str, Any]) -> int | None:
+    """Return the battery level. On wall power, 0 means no batteries are fitted."""
+    level = feeder.get("batteryLevel")
+    return None if level == 0 and feeder.get("powerMode") == "AC" else level
+
+
+def _meal_grams(meal: dict[str, Any] | None) -> float | None:
+    """Return how much was eaten, if one cat ate alone. A shared meal has only a total."""
+    cls = (meal or {}).get("normalisedClassifications") or {}
+    if len(cls.get("individualConsumptions") or []) != 1:
+        return None
+    return cls.get("totalConsumptionAmount")
+
+
 @dataclass(frozen=True, kw_only=True)
 class MachineSensorDescription(SensorEntityDescription):
-    """Describes a monitor sensor."""
+    """Describes a monitor or feeder sensor."""
 
     value_fn: Callable[[dict[str, Any]], Any]
 
@@ -188,6 +210,85 @@ CAT_WEIGHT = LatestSensorDescription(
     value_fn=_weight_kg,
 )
 
+FEEDER_SENSORS: tuple[MachineSensorDescription, ...] = (
+    MachineSensorDescription(
+        key="kibble",
+        translation_key="kibble",
+        value_fn=lambda f: f.get("kibbleStatus"),
+    ),
+    MachineSensorDescription(
+        key="next_dispense",
+        translation_key="next_dispense",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda f: next_dispense(f, dt_util.utcnow()),
+    ),
+    MachineSensorDescription(
+        key="battery",
+        device_class=SensorDeviceClass.BATTERY,
+        native_unit_of_measurement=PERCENTAGE,
+        state_class=SensorStateClass.MEASUREMENT,
+        value_fn=_feeder_battery,
+    ),
+    MachineSensorDescription(
+        key="power_mode",
+        translation_key="power_mode",
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda f: f.get("powerMode"),
+    ),
+    MachineSensorDescription(
+        key="wifi_rssi",
+        device_class=SensorDeviceClass.SIGNAL_STRENGTH,
+        native_unit_of_measurement=SIGNAL_STRENGTH_DECIBELS_MILLIWATT,
+        state_class=SensorStateClass.MEASUREMENT,
+        entity_category=EntityCategory.DIAGNOSTIC,
+        value_fn=lambda f: f.get("wifiRssi"),
+    ),
+)
+
+DISPENSE_SENSORS: tuple[LatestSensorDescription, ...] = (
+    LatestSensorDescription(
+        key="last_dispense",
+        translation_key="last_dispense",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda d: _time((d or {}).get("dispensedAt")),
+    ),
+    LatestSensorDescription(
+        key="last_dispense_weight",
+        translation_key="last_dispense_weight",
+        device_class=SensorDeviceClass.WEIGHT,
+        native_unit_of_measurement=UnitOfMass.GRAMS,
+        suggested_display_precision=1,
+        value_fn=lambda d: (d or {}).get("weight"),
+    ),
+)
+
+MEAL_SENSORS: tuple[LatestSensorDescription, ...] = (
+    LatestSensorDescription(
+        key="last_meal",
+        translation_key="last_meal",
+        device_class=SensorDeviceClass.TIMESTAMP,
+        value_fn=lambda m: _time((m or {}).get("startTime")),
+    ),
+    LatestSensorDescription(
+        key="last_meal_amount",
+        translation_key="last_meal_amount",
+        device_class=SensorDeviceClass.WEIGHT,
+        native_unit_of_measurement=UnitOfMass.GRAMS,
+        suggested_display_precision=1,
+        value_fn=_meal_grams,
+    ),
+)
+
+EATEN_TODAY = SensorEntityDescription(
+    key="eaten_today",
+    translation_key="eaten_today",
+    device_class=SensorDeviceClass.WEIGHT,
+    native_unit_of_measurement=UnitOfMass.GRAMS,
+    # Not total_increasing: labeling a meal in the app can move it to another cat.
+    state_class=SensorStateClass.TOTAL,
+    suggested_display_precision=1,
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -207,6 +308,18 @@ async def async_setup_entry(
         entities += [CatCountSensor(coordinator, cat_id, d) for d in COUNT_SENSORS]
         entities += [CatLatestSensor(coordinator, cat_id, d) for d in (*LATEST_SENSORS, CAT_WEIGHT)]
     async_add_entities(entities)
+    add_with_feeder(
+        entry,
+        async_add_entities,
+        lambda feeder_id: [
+            *(FeederSensor(coordinator, feeder_id, d) for d in FEEDER_SENSORS),
+            *(FeederDispenseSensor(coordinator, feeder_id, d) for d in DISPENSE_SENSORS),
+        ],
+        lambda cat_id: [
+            *(CatMealSensor(coordinator, cat_id, d) for d in MEAL_SENSORS),
+            CatEatenSensor(coordinator, cat_id),
+        ],
+    )
 
 
 class MachineSensor(PetivityMachineEntity, SensorEntity):
@@ -325,3 +438,77 @@ class CatLatestSensor(PetivityCatEntity, SensorEntity):
         # scale could not weigh does not blank the sensor.
         source = data.cat_weighed if self.entity_description is CAT_WEIGHT else data.cat_latest
         return self.entity_description.value_fn(source.get(self.cat_id))
+
+
+class FeederSensor(PetivityFeederEntity, SensorEntity):
+    """A feeder property."""
+
+    entity_description: MachineSensorDescription
+
+    def __init__(
+        self, coordinator: PetivityCoordinator, feeder_id: str, description: MachineSensorDescription
+    ) -> None:
+        super().__init__(coordinator, feeder_id, description.key)
+        self.entity_description = description
+
+    @property
+    def native_value(self) -> Any:
+        return self.entity_description.value_fn(self.feeder)
+
+
+class FeederDispenseSensor(PetivityFeederEntity, RestoreSensor):
+    """A value from the last scheduled dispense, kept overnight and across restarts."""
+
+    entity_description: LatestSensorDescription
+    _restored: Any = None
+
+    def __init__(
+        self, coordinator: PetivityCoordinator, feeder_id: str, description: LatestSensorDescription
+    ) -> None:
+        super().__init__(coordinator, feeder_id, description.key)
+        self.entity_description = description
+
+    async def async_added_to_hass(self) -> None:
+        await super().async_added_to_hass()
+        if (last := await self.async_get_last_sensor_data()) is not None:
+            self._restored = last.native_value
+
+    @property
+    def native_value(self) -> Any:
+        dispense = self.coordinator.data.feeder_last_dispense.get(self.feeder_id)
+        return self._restored if dispense is None else self.entity_description.value_fn(dispense)
+
+
+class CatMealSensor(PetivityCatMealEntity, SensorEntity):
+    """A value from one cat's latest meal."""
+
+    entity_description: LatestSensorDescription
+
+    def __init__(
+        self, coordinator: PetivityCoordinator, cat_id: str, description: LatestSensorDescription
+    ) -> None:
+        super().__init__(coordinator, cat_id, description.key)
+        self.entity_description = description
+
+    @property
+    def native_value(self) -> Any:
+        return self.entity_description.value_fn(
+            self.coordinator.data.cat_last_meal.get(self.cat_id)
+        )
+
+
+class CatEatenSensor(PetivityCatMealEntity, SensorEntity):
+    """What one cat ate since local midnight."""
+
+    entity_description = EATEN_TODAY
+
+    def __init__(self, coordinator: PetivityCoordinator, cat_id: str) -> None:
+        super().__init__(coordinator, cat_id, EATEN_TODAY.key)
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.data.cat_eaten_today.get(self.cat_id)
+
+    @property
+    def last_reset(self) -> datetime:
+        return dt_util.start_of_local_day()

@@ -21,3 +21,4 @@ EVENT_LOOKBACK = timedelta(hours=6)
 
 MANUFACTURER = "Purina Petivity"
 MACHINE_MODEL = "Smart Litter Box Monitor"
+FEEDER_MODEL = "Smart Feeder"

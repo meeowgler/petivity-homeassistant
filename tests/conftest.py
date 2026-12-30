@@ -170,6 +170,7 @@ def mock_client(mock_auth: MagicMock) -> Generator[MagicMock]:
     client = MagicMock()
     client.async_get_household = AsyncMock(return_value=household())
     client.async_get_events = AsyncMock(return_value=[])
+    client.async_get_feeding = AsyncMock(return_value={"feeders": []})
     client.async_get_feeder_report = AsyncMock(return_value={"feeders": []})
     with (
         patch("custom_components.petivity.PetivityClient", return_value=client),

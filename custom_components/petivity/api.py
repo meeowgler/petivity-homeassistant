@@ -14,7 +14,7 @@ import base64
 import json
 import logging
 import re
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
@@ -31,7 +31,7 @@ GRAPHQL_URL = "https://api.petivity.com/graphql"
 # ("Python/...", "aiohttp/...", "curl/...") with a 403. Any descriptive agent
 # is accepted, so identify the integration honestly. Keep it to a bare
 # product token: an agent containing a URL is blocked too.
-USER_AGENT = "petivity-homeassistant/0.5.0b1"
+USER_AGENT = "petivity-homeassistant/0.5.0b2"
 
 # Petivity's gateway times out now and then (HTTP 504), and a connection or
 # DNS lookup can fail once. One retry after a pause rides out those blips
@@ -129,8 +129,56 @@ query PetivityEvents(
 }
 """ % _EVENT_FIELDS
 
+# Everything the Smart Feeder entities read, in one request per poll.
+QUERY_FEEDING = """
+query PetivityFeeding($jwt: String!, $now: DateTime!, $today: Date!) {
+  authenticate(jwt: $jwt) {
+    myHousehold {
+      feeders(filters: { isFrozen: false }) {
+        id
+        name
+        powerMode
+        batteryLevel
+        batteryNotification
+        wifiRssi
+        kibbleStatus
+        jamState
+        tipState
+        mcuFirmwareVersion
+        connectivityStatus { connected }
+        schedule { enabled entries { dayOfWeek dispenseTime enabled } }
+        todaysSchedule { dispense { id weight dispensedAt status } }
+      }
+      consumptionEvents(
+        page: 1
+        perPage: 50
+        sort: START_TIME_DESC
+        filters: { allOf: { startTime: { to: $now } } }
+      ) {
+        edges {
+          node {
+            id
+            startTime
+            normalisedClassifications {
+              individualConsumptions { isCat catId }
+              totalConsumptionAmount
+            }
+          }
+        }
+      }
+      cats {
+        id
+        aggregatedConsumption(startDate: $today, endDate: $today) {
+          edges { node { date consumptionAmountGrams } }
+        }
+      }
+    }
+  }
+}
+"""
+
 # What the app itself asks for a Smart Feeder. Only the diagnostics download uses
-# these for now, to see real answers before there are entities. Serial numbers,
+# these, to show the raw answers. Serial numbers,
 # the MAC address and the time zone are left out on purpose. The name is only
 # asked for so the download can remove it from any text.
 FEEDER_QUERIES = {
@@ -339,6 +387,22 @@ class PetivityClient:
                 break
             page += 1
         return events
+
+    async def async_get_feeding(self, now: datetime, today: date) -> dict[str, Any]:
+        """Return the Smart Feeders, the latest meals and what each cat ate today.
+
+        ``today`` is the local day, which is how Petivity adds up the meals.
+        """
+        problems: list[str] = []
+        data = await self._query(
+            QUERY_FEEDING, {"now": utc_iso(now), "today": today.isoformat()}, problems
+        )
+        household = data.get("myHousehold") or {}
+        if household.get("feeders") is None:
+            raise PetivityConnectionError(f"no feeder answer: {'; '.join(problems) or 'empty'}")
+        if problems:
+            _LOGGER.debug("Petivity feeder answer came with errors: %s", "; ".join(problems))
+        return household
 
     async def async_get_feeder_report(self) -> dict[str, Any]:
         """Return the raw answers about Smart Feeders. The diagnostics mask them.

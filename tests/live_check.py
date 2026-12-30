@@ -48,6 +48,7 @@ async def main() -> None:
         household = await client.async_get_household()
         start = datetime.combine(datetime.now().date(), time.min).astimezone()
         events = await client.async_get_events(start, datetime.now(timezone.utc))
+        feeding = await client.async_get_feeding(datetime.now(timezone.utc), datetime.now().date())
         renewed = auth.id_token != id_token
         print(f"session renewed: {renewed}; refresh token changed: {auth.refresh_token != refresh_token}")
         if jar_path:
@@ -64,11 +65,18 @@ async def main() -> None:
     async def events_fn(*_):
         return events
 
+    async def feeding_fn():
+        return feeding
+
     fake.client.async_get_household = household_fn
     fake.client.async_get_events = events_fn
+    fake._async_get_feeding = feeding_fn
     data = await coord.PetivityCoordinator._async_update_data(fake)
 
-    print(f"\n{len(data.machines)} monitors, {len(data.cats)} cats, {len(events)} events today")
+    print(
+        f"\n{len(data.machines)} monitors, {len(feeding['feeders'])} feeders, "
+        f"{len(data.cats)} cats, {len(events)} events today"
+    )
     for machine_id, machine in data.machines.items():
         print(f"\n[monitor] {machine.get('name')}")
         for d in MACHINE_SENSORS:
