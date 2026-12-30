@@ -82,17 +82,19 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
         auth = PurinaAuth(self.hass, session, user_input[CONF_EMAIL], user_input[CONF_PASSWORD])
         try:
             await auth.async_login(interactive=True)
+            return await self._household(auth, session, user_input)
         except PetivityMfaRequired:
             self._mfa = (auth, session, user_input)
             return {"base": MFA}, None, {}
         except PetivityAuthError:
-            session.detach()
             return {"base": "invalid_auth"}, None, {}
         except PetivityError:
             _LOGGER.exception("Could not reach Petivity")
-            session.detach()
             return {"base": "cannot_connect"}, None, {}
-        return await self._household(auth, session, user_input)
+        finally:
+            # Also when the sign-in is cancelled; only a code step keeps it.
+            if self._mfa is None:
+                session.detach()
 
     async def _household(
         self, auth: PurinaAuth, session: aiohttp.ClientSession, user_input: dict[str, Any]

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import aiohttp
@@ -9,6 +10,7 @@ from homeassistant.config_entries import SOURCE_USER
 from homeassistant.core import HomeAssistant
 from homeassistant.data_entry_flow import FlowResultType
 from homeassistant.helpers import aiohttp_client
+import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
 
 from custom_components.petivity.api import (
@@ -291,3 +293,23 @@ async def test_reauth_code_already_sent_skips_the_method_step(
     await hass.async_block_till_done()
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     await hass.async_block_till_done()
+
+
+async def test_cancelled_sign_in_detaches_the_session(
+    hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
+) -> None:
+    created: list[aiohttp.ClientSession] = []
+
+    def capture(hass: HomeAssistant, **kwargs):
+        created.append(aiohttp_client.async_create_clientsession(hass, **kwargs))
+        return created[-1]
+
+    mock_auth.async_login.side_effect = asyncio.CancelledError
+    with patch(
+        "custom_components.petivity.config_flow.async_create_clientsession", side_effect=capture
+    ):
+        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        with pytest.raises(asyncio.CancelledError):
+            await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
+    [session] = created
+    assert session.closed

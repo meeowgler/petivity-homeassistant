@@ -8,6 +8,7 @@ import json
 import re
 import time
 
+import aiohttp
 import pytest
 from cryptography.hazmat.primitives import serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -468,3 +469,46 @@ async def test_method_page_is_not_a_code_page(
     with pytest.raises(PetivityMfaRequired):
         await auth.async_login(interactive=True)
     assert not auth.mfa_code_sent
+
+
+# --- Network failures during the sign-in, seen from the config flow ----------
+
+USER_INPUT = {"email": "cat@example.com", "password": "hunter2"}
+
+
+async def _submit_sign_in(hass: HomeAssistant) -> dict:
+    result = await hass.config_entries.flow.async_init("petivity", context={"source": "user"})
+    return await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
+
+
+async def test_timeout_signing_in_shows_cannot_connect(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.get(AUTHORIZE, exc=TimeoutError())
+    result = await _submit_sign_in(hass)
+    assert result["step_id"] == "user"
+    assert result["errors"] == {"base": "cannot_connect"}
+
+
+async def test_timeout_sending_the_code_shows_code_not_sent(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    aioclient_mock.post(PHONE, exc=TimeoutError())
+    _mock_mfa_pages(aioclient_mock)
+    result = await _submit_sign_in(hass)
+    assert result["step_id"] == "mfa_method"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"method": "voice"})
+    assert result["step_id"] == "mfa_method"
+    assert result["errors"] == {"base": "code_not_sent"}
+
+
+async def test_lost_connection_verifying_the_code_aborts(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    _mock_sms_first(aioclient_mock)
+    aioclient_mock.post(SMS, exc=aiohttp.ClientConnectionError("lost"))
+    result = await _submit_sign_in(hass)
+    assert result["step_id"] == "mfa_code"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": "123456"})
+    assert result["type"] == "abort"
+    assert result["reason"] == "mfa_failed"

@@ -520,30 +520,33 @@ class PurinaAuth:
         if form is not None:
             headers["Content-Type"] = "application/x-www-form-urlencoded"
             headers["Origin"] = AUTH0
-        for _ in range(_MAX_REDIRECTS):
-            async with session.request(
-                method,
-                url,
-                data=body,
-                headers=headers,
-                allow_redirects=False,
-                timeout=aiohttp.ClientTimeout(total=30),
-            ) as resp:
-                if resp.status in (301, 302, 303, 307, 308):
-                    location = resp.headers.get("Location", "")
-                    if location.startswith("arbuckle:"):
-                        query = parse_qs(urlsplit(location).query)
-                        return "", (query.get("code") or [None])[0]
-                    url = urljoin(str(resp.url), location)
-                    if resp.status in (301, 302, 303):
-                        method, body = "GET", None
-                        headers.pop("Content-Type", None)
-                    continue
-                text = await resp.text()
-                if resp.status not in accept:
-                    raise PetivityConnectionError(f"Purina login returned HTTP {resp.status}")
-                self._last_url = url
-                return text, None
+        try:
+            for _ in range(_MAX_REDIRECTS):
+                async with session.request(
+                    method,
+                    url,
+                    data=body,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=30),
+                ) as resp:
+                    if resp.status in (301, 302, 303, 307, 308):
+                        location = resp.headers.get("Location", "")
+                        if location.startswith("arbuckle:"):
+                            query = parse_qs(urlsplit(location).query)
+                            return "", (query.get("code") or [None])[0]
+                        url = urljoin(str(resp.url), location)
+                        if resp.status in (301, 302, 303):
+                            method, body = "GET", None
+                            headers.pop("Content-Type", None)
+                        continue
+                    text = await resp.text()
+                    if resp.status not in accept:
+                        raise PetivityConnectionError(f"Purina login returned HTTP {resp.status}")
+                    self._last_url = url
+                    return text, None
+        except (aiohttp.ClientError, TimeoutError) as err:
+            raise PetivityConnectionError(f"Purina login: {err or type(err).__name__}") from err
         raise PetivityConnectionError("too many redirects during Purina sign-in")
 
     async def _token(
