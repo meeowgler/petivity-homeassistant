@@ -16,16 +16,43 @@
           "email": "Email address",
           "password": "Password"
         }
+      },
+      "mfa_method": {
+        "title": "Purina asks for a code",
+        "description": "Purina wants to confirm it's you with a one-time code sent to the phone number on your Petivity account. How should Purina send it?",
+        "data": {
+          "method": "Send the code by"
+        }
+      },
+      "mfa_code": {
+        "title": "Enter the code",
+        "description": "Enter the code Purina sent to the phone number on your Petivity account.",
+        "data": {
+          "code": "Code"
+        }
       }
     },
     "error": {
       "invalid_auth": "Petivity did not accept that email and password.",
-      "cannot_connect": "Could not reach Petivity."
+      "cannot_connect": "Could not reach Petivity.",
+      "invalid_code": "Purina did not accept that code. Check it and try again.",
+      "code_not_sent": "Purina could not send the code. Try the other method, or try again later."
     },
     "abort": {
       "already_configured": "This Petivity household is already configured.",
       "reauth_successful": "Petivity sign-in updated.",
-      "wrong_account": "That account is a different Petivity household."
+      "wrong_account": "That account is a different Petivity household.",
+      "mfa_failed": "Purina did not finish the sign-in after the code. Start again.",
+      "invalid_auth": "Petivity did not accept the sign-in.",
+      "cannot_connect": "Could not reach Petivity."
+    }
+  },
+  "selector": {
+    "mfa_method": {
+      "options": {
+        "voice": "Voice call",
+        "sms": "Text message"
+      }
     }
   },
   "entity": {

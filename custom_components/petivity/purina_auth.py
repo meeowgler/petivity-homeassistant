@@ -19,6 +19,7 @@ import base64
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 import hashlib
+import html as html_lib
 import json
 import logging
 import re
@@ -34,7 +35,13 @@ from cryptography.hazmat.primitives.asymmetric.utils import decode_dss_signature
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_create_clientsession
 
-from .api import PetivityAuthError, PetivityConnectionError, jwt_expiry
+from .api import (
+    PetivityAuthError,
+    PetivityConnectionError,
+    PetivityMfaCodeError,
+    PetivityMfaRequired,
+    jwt_expiry,
+)
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -59,6 +66,9 @@ _HTML_HEADERS = {
 
 # Renew the ID token this many seconds before it expires.
 _TOKEN_MARGIN = 300
+# Auth0 re-renders a rejected MFA step (a wrong code) as a page with an error
+# status, typically 400, rather than 200.
+_MFA_PAGE_STATUSES = (200, 400, 401, 403, 429)
 _MAX_REDIRECTS = 10
 
 
@@ -140,6 +150,48 @@ def _transaction_state(context: dict) -> str:
     return state
 
 
+def _form(page: str) -> tuple[str | None, dict[str, str], set[str], dict[str, list[str]]]:
+    """Read the first form of a classic hosted login page (the MFA steps).
+
+    Returns its action, its hidden fields (name -> value), the names of all its
+    fields, and the values offered by each radio group.
+    """
+    match = re.search(r"<form\b([^>]*)>(.*?)</form>", page, re.S | re.I)
+    if not match:
+        return None, {}, set(), {}
+    action = re.search(r'action="([^"]*)"', match.group(1))
+    hidden: dict[str, str] = {}
+    names: set[str] = set()
+    radios: dict[str, list[str]] = {}
+    for tag in re.finditer(r"<(?:input|button|select|textarea)\b([^>]*)>", match.group(2), re.I):
+        attrs = {k.lower(): html_lib.unescape(v) for k, v in re.findall(r'([\w-]+)="([^"]*)"', tag.group(1))}
+        name = attrs.get("name")
+        if not name:
+            continue
+        names.add(name)
+        kind = attrs.get("type", "").lower()
+        if kind == "hidden":
+            hidden[name] = attrs.get("value", "")
+        elif kind == "radio":
+            radios.setdefault(name, []).append(attrs.get("value", ""))
+    return (html_lib.unescape(action.group(1)) if action else None), hidden, names, radios
+
+
+def _is_mfa(url: str) -> bool:
+    return urlsplit(url).path.startswith("/u/mfa-")
+
+
+class _PendingMfa:
+    """A sign-in stopped at Purina's phone check, kept until the code arrives."""
+
+    def __init__(self, session: aiohttp.ClientSession, key, verifier: str, url: str, page: str) -> None:
+        self.session = session
+        self.key = key
+        self.verifier = verifier
+        self.url = url
+        self.page = page
+
+
 def _json_or_empty(text: str) -> dict:
     try:
         parsed = json.loads(text)
@@ -179,16 +231,99 @@ class PurinaAuth:
         self.refresh_token = (refresh_token or "").strip() or None
         self._key = _load_key(dpop_key_pem) if dpop_key_pem else None
         self._lock = asyncio.Lock()
+        self._last_url = ""
+        self._pending: _PendingMfa | None = None
 
     @property
     def dpop_key_pem(self) -> str | None:
         """The DPoP private key, to persist alongside the refresh token."""
         return _dump_key(self._key) if self._key is not None else None
 
-    async def async_login(self) -> None:
-        """Sign in with the email and password (used by the config flow)."""
+    async def async_login(self, *, interactive: bool = False) -> None:
+        """Sign in with the email and password (used by the config flow).
+
+        With ``interactive``, a sign-in that Purina stops at its phone check
+        raises PetivityMfaRequired and is kept open: call async_send_code and
+        then async_verify_code to finish it, or async_cancel_mfa.
+        """
         async with self._lock:
-            await self._login()
+            await self._login(interactive=interactive)
+
+    async def async_send_code(self, method: str = "voice") -> None:
+        """Ask Purina to send the one-time code by ``voice`` call or ``sms``."""
+        async with self._lock:
+            pending = self._require_pending()
+            action, hidden, names, radios = _form(pending.page)
+            if "code" in names:
+                return  # Purina already sent a code and shows the code page
+            offered = radios.get("type", [])
+            if method not in offered:
+                raise PetivityConnectionError(
+                    f"Purina did not offer {method} (offered: {', '.join(offered) or 'nothing'})"
+                )
+            form = {**hidden, "type": method, "action": "default"}
+            page, _ = await self._navigate(
+                pending.session,
+                "POST",
+                urljoin(pending.url, action or pending.url),
+                form=form,
+                accept=_MFA_PAGE_STATUSES,
+            )
+            if "code" not in _form(page)[2]:
+                _LOGGER.debug("Purina page after asking for a code: %s, fields %s",
+                              urlsplit(self._last_url).path, sorted(_form(page)[2]))
+                raise PetivityConnectionError("Purina did not show a page to enter the code")
+            pending.url, pending.page = self._last_url, page
+
+    async def async_verify_code(self, code: str) -> None:
+        """Send the one-time code and finish the sign-in."""
+        async with self._lock:
+            pending = self._require_pending()
+            action, hidden, names, _ = _form(pending.page)
+            form = {**hidden, "code": code.strip().replace(" ", ""), "action": "default"}
+            if "rememberBrowser" in names:
+                form["rememberBrowser"] = "true"
+            page, auth_code = await self._navigate(
+                pending.session,
+                "POST",
+                urljoin(pending.url, action or pending.url),
+                form=form,
+                accept=_MFA_PAGE_STATUSES,
+            )
+            if not auth_code:
+                if "code" in _form(page)[2]:
+                    pending.url, pending.page = self._last_url, page
+                    raise PetivityMfaCodeError("Purina did not accept the code")
+                _LOGGER.debug("Purina page after the code: %s", urlsplit(self._last_url).path)
+                raise PetivityAuthError("Purina did not finish the sign-in after the code")
+            tokens = await self._token(
+                pending.session,
+                pending.key,
+                {
+                    "client_id": CLIENT_ID,
+                    "grant_type": "authorization_code",
+                    "code": auth_code,
+                    "redirect_uri": REDIRECT_URI,
+                    "code_verifier": pending.verifier,
+                },
+            )
+            self._key = pending.key
+            self._apply(tokens)
+            self._drop_pending()
+
+    def async_cancel_mfa(self) -> None:
+        """Forget a sign-in waiting for its code."""
+        self._drop_pending()
+
+    def _require_pending(self) -> _PendingMfa:
+        if self._pending is None:
+            raise PetivityAuthError("no sign-in is waiting for a code")
+        return self._pending
+
+    def _drop_pending(self) -> None:
+        if self._pending is not None:
+            self._pending.session.detach()
+            self._pending = None
 
     async def async_id_token(self, *, force: bool = False) -> str:
         """Return a usable ID token, renewing or signing in again as needed."""
@@ -226,7 +361,7 @@ class PurinaAuth:
         finally:
             session.detach()
 
-    async def _login(self) -> None:
+    async def _login(self, *, interactive: bool = False) -> None:
         # Key generation is CPU work; keep it off the event loop.
         key = await self._hass.async_add_executor_job(
             ec.generate_private_key, ec.SECP256R1()
@@ -252,6 +387,7 @@ class PurinaAuth:
                 ).encode()
             ),
         }
+        self._drop_pending()
         async with self._sign_in_session() as session:
             html, _ = await self._navigate(session, "GET", f"{AUTH0}/authorize?{urlencode(params)}")
             state = _transaction_state(_login_context(html))
@@ -270,7 +406,7 @@ class PurinaAuth:
                 },
             )
             state = _transaction_state(_login_context(html))
-            _, code = await self._navigate(
+            html, code = await self._navigate(
                 session,
                 "POST",
                 f"{AUTH0}/u/login/password?state={state}",
@@ -281,6 +417,24 @@ class PurinaAuth:
                     "action": "default",
                 },
             )
+            if not code and _is_mfa(self._last_url):
+                if not interactive:
+                    # Never call or text the user unprompted: ask for a reauth.
+                    raise PetivityAuthError(
+                        "Purina asks for a code sent to the phone on the account; "
+                        "sign in again from Home Assistant"
+                    )
+                # Keep this sign-in (and its cookies) for the code step.
+                self._pending = _PendingMfa(
+                    async_create_clientsession(
+                        self._hass, auto_cleanup=False, cookie_jar=session.cookie_jar
+                    ),
+                    key,
+                    verifier,
+                    self._last_url,
+                    html,
+                )
+                raise PetivityMfaRequired("Purina asks for a code sent to the phone on the account")
             if not code:
                 raise PetivityAuthError("Purina did not accept the email or password")
             tokens = await self._token(
@@ -325,13 +479,16 @@ class PurinaAuth:
         method: str,
         url: str,
         form: dict[str, str] | None = None,
+        accept: tuple[int, ...] = (200,),
     ) -> tuple[str, str | None]:
         """Issue one request and follow HTTP redirects by hand.
 
         aiohttp cannot follow a redirect to the app's ``arbuckle://`` scheme,
         so redirects are chased manually and the loop stops at the first page
         it lands on or at that callback. Returns ``(page_html, code)``; the
-        code is set only when the callback carried one.
+        code is set only when the callback carried one. ``accept`` lists the
+        statuses whose page is returned instead of raising (the MFA steps
+        re-render a rejected code with an error status).
         """
         body: bytes | None = urlencode(form).encode() if form is not None else None
         headers = dict(_HTML_HEADERS)
@@ -358,8 +515,9 @@ class PurinaAuth:
                         headers.pop("Content-Type", None)
                     continue
                 text = await resp.text()
-                if resp.status != 200:
+                if resp.status not in accept:
                     raise PetivityConnectionError(f"Purina login returned HTTP {resp.status}")
+                self._last_url = url
                 return text, None
         raise PetivityConnectionError("too many redirects during Purina sign-in")
 
