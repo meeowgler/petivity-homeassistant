@@ -13,12 +13,14 @@ import asyncio
 import base64
 import json
 import logging
-from datetime import datetime, timezone
+import re
+from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any
 
 import aiohttp
 
 if TYPE_CHECKING:
+    from .cookie_auth import CookieAuth
     from .purina_auth import PurinaAuth
 
 _LOGGER = logging.getLogger(__name__)
@@ -29,7 +31,7 @@ GRAPHQL_URL = "https://api.petivity.com/graphql"
 # ("Python/...", "aiohttp/...", "curl/...") with a 403. Any descriptive agent
 # is accepted, so identify the integration honestly. Keep it to a bare
 # product token: an agent containing a URL is blocked too.
-USER_AGENT = "petivity-homeassistant/0.4.0"
+USER_AGENT = "petivity-homeassistant/0.5.0b1"
 
 # Petivity's gateway times out now and then (HTTP 504), and a connection or
 # DNS lookup can fail once. One retry after a pause rides out those blips
@@ -127,6 +129,64 @@ query PetivityEvents(
 }
 """ % _EVENT_FIELDS
 
+# What the app itself asks for a Smart Feeder. Only the diagnostics download uses
+# these for now, to see real answers before there are entities. Serial numbers,
+# the MAC address and the time zone are left out on purpose. The name is only
+# asked for so the download can remove it from any text.
+FEEDER_QUERIES = {
+    "feeders": """
+      feeders(filters: { isFrozen: false }) {
+        id name createdAt updatedAt
+        schedule { enabled accepted entries { dayOfWeek dispenseAmount dispenseTime enabled } }
+        associatedCat { id }
+        connectivityStatus { disconnectReason lastUpdate connected }
+        todaysSchedule {
+          time dispenseAmount state
+          dispense {
+            id error intendedDispenseTime portion weight receivedAt dispensedAt status mode
+            feederScheduleEntry { id dispenseTime dayOfWeek dispenseAmount enabled }
+          }
+        }
+        wifiRssi firstConnectedAt isFrozen kibbleStatus jamState tipState
+      }
+    """,
+    "status": """
+      feeders(filters: { isFrozen: false }) {
+        id powerMode batteryLevel batteryNotification bowlStatus pirTriggered cameraActive
+        lastStatusAt selfCorrectionState selfCorrectionTime
+        hardwareVersion mcuFirmwareVersion socFirmwareVersion
+      }
+    """,
+    "meals": """
+      consumptionEvents(
+        page: 1
+        perPage: 50
+        sort: START_TIME_DESC
+        filters: { allOf: { startTime: { to: $now } } }
+      ) {
+        pageInfo { hasNextPage totalCount }
+        edges {
+          node {
+            id startTime labelledAt candidateTrainingRequest
+            normalisedClassifications {
+              individualConsumptions { id isCat catId }
+              totalConsumptionAmount
+            }
+          }
+        }
+      }
+    """,
+    "cats": """
+      cats {
+        id feederLabelCount feederIsTrained
+        aggregatedConsumption(startDate: $from, endDate: $to) {
+          edges { node { date consumptionAmountGrams } }
+        }
+      }
+    """,
+}
+_FEEDER_VARIABLES = {"now": "DateTime!", "from": "Date!", "to": "Date!"}
+
 _EVENTS_PER_PAGE = 100
 _EVENTS_MAX_PAGES = 10
 
@@ -170,50 +230,88 @@ def utc_iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
 
 
+async def async_graphql(
+    session: aiohttp.ClientSession,
+    query: str,
+    variables: dict[str, Any],
+    cookies: CookieAuth | None = None,
+) -> dict[str, Any]:
+    """Run one GraphQL request, retrying a passing failure once."""
+    try:
+        return await _graphql_once(session, query, variables, cookies)
+    except _PetivityTransientError as err:
+        _LOGGER.debug("Petivity request failed (%s); retrying in %s s", err, _RETRY_DELAY)
+    await asyncio.sleep(_RETRY_DELAY)
+    return await _graphql_once(session, query, variables, cookies)
+
+
+async def _graphql_once(
+    session: aiohttp.ClientSession,
+    query: str,
+    variables: dict[str, Any],
+    cookies: CookieAuth | None,
+) -> dict[str, Any]:
+    headers = {"User-Agent": USER_AGENT, "Accept": "application/json"}
+    if cookies is not None:
+        headers["Cookie"] = cookies.cookie_header
+    try:
+        async with session.post(
+            GRAPHQL_URL,
+            json={"query": query, "variables": variables},
+            headers=headers,
+            timeout=aiohttp.ClientTimeout(total=60),
+        ) as resp:
+            if resp.status in _RETRY_STATUSES:
+                raise _PetivityTransientError(f"GraphQL returned HTTP {resp.status}")
+            if resp.status == 401 and cookies is not None:
+                # The cookies ran out. A 403 stays a connection error: Akamai
+                # answers 403 to clients it blocks.
+                raise PetivityAuthError("Petivity rejected the cookies (HTTP 401)")
+            if resp.status != 200:
+                raise PetivityConnectionError(f"GraphQL returned HTTP {resp.status}")
+            if cookies is not None:
+                cookies.absorb(resp)
+            return await resp.json(content_type=None)
+    except (aiohttp.ClientConnectionError, TimeoutError) as err:
+        raise _PetivityTransientError(f"GraphQL request failed: {err}") from err
+    except (aiohttp.ClientError, ValueError) as err:
+        raise PetivityConnectionError(f"GraphQL request failed: {err}") from err
+
+
 class PetivityClient:
     """Minimal Petivity GraphQL client, authenticated by a token provider."""
 
-    def __init__(self, session: aiohttp.ClientSession, auth: PurinaAuth) -> None:
+    def __init__(
+        self,
+        session: aiohttp.ClientSession,
+        auth: PurinaAuth | CookieAuth,
+        cookies: CookieAuth | None = None,
+    ) -> None:
         self._session = session
         self._auth = auth
+        # Set for a cookie sign-in: the requests then carry the cookies too.
+        self._cookies = cookies
 
-    async def _post(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        try:
-            return await self._post_once(query, variables)
-        except _PetivityTransientError as err:
-            _LOGGER.debug("Petivity request failed (%s); retrying in %s s", err, _RETRY_DELAY)
-        await asyncio.sleep(_RETRY_DELAY)
-        return await self._post_once(query, variables)
+    async def _query(
+        self, query: str, variables: dict[str, Any], problems: list[str] | None = None
+    ) -> dict[str, Any]:
+        """Run a query inside ``authenticate(jwt:)`` and return that object.
 
-    async def _post_once(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        try:
-            async with self._session.post(
-                GRAPHQL_URL,
-                json={"query": query, "variables": variables},
-                headers={"User-Agent": USER_AGENT, "Accept": "application/json"},
-                timeout=aiohttp.ClientTimeout(total=60),
-            ) as resp:
-                if resp.status in _RETRY_STATUSES:
-                    raise _PetivityTransientError(f"GraphQL returned HTTP {resp.status}")
-                if resp.status != 200:
-                    raise PetivityConnectionError(f"GraphQL returned HTTP {resp.status}")
-                return await resp.json(content_type=None)
-        except (aiohttp.ClientConnectionError, TimeoutError) as err:
-            raise _PetivityTransientError(f"GraphQL request failed: {err}") from err
-        except (aiohttp.ClientError, ValueError) as err:
-            raise PetivityConnectionError(f"GraphQL request failed: {err}") from err
-
-    async def _query(self, query: str, variables: dict[str, Any]) -> dict[str, Any]:
-        """Run a query inside ``authenticate(jwt:)`` and return that object."""
+        ``problems`` collects the errors that came along with an answer.
+        """
         # ``authenticate`` returns null for a token the API will not accept, so
         # a null answer earns one retry with a freshly forced token before it
         # is treated as an error.
         body: dict[str, Any] = {}
         for force in (False, True):
             token = await self._auth.async_id_token(force=force)
-            body = await self._post(query, {**variables, "jwt": token})
+            body = await async_graphql(
+                self._session, query, {**variables, "jwt": token}, self._cookies
+            )
             auth = (body.get("data") or {}).get("authenticate")
             if auth is not None:
+                if problems is not None:
+                    problems.extend(e.get("message", "") for e in body.get("errors") or [])
                 return auth
         messages = "; ".join(e.get("message", "") for e in body.get("errors") or [])
         raise PetivityConnectionError(f"GraphQL error: {messages or 'no data'}")
@@ -241,3 +339,36 @@ class PetivityClient:
                 break
             page += 1
         return events
+
+    async def async_get_feeder_report(self) -> dict[str, Any]:
+        """Return the raw answers about Smart Feeders. The diagnostics mask them.
+
+        Each query stands alone, so one the API refuses does not hide the rest.
+        """
+        now = datetime.now(timezone.utc)
+        values = {
+            "now": utc_iso(now),
+            "from": (now - timedelta(days=14)).date().isoformat(),
+            "to": now.date().isoformat(),
+        }
+        report: dict[str, Any] = {}
+        problems: dict[str, list[str]] = {}
+        for name, fields in FEEDER_QUERIES.items():
+            used = {key: values[key] for key in values if re.search(rf"\${key}\b", fields)}
+            declared = "".join(f", ${key}: {_FEEDER_VARIABLES[key]}" for key in used)
+            query = (
+                f"query PetivityFeeder($jwt: String!{declared}) "
+                f"{{ authenticate(jwt: $jwt) {{ myHousehold {{ {fields} }} }} }}"
+            )
+            found: list[str] = []
+            try:
+                report[name] = (await self._query(query, used, found)).get("myHousehold")
+            except PetivityError as err:
+                found.append(str(err))
+            if found:
+                problems[name] = found
+            if name == "feeders" and not found and not (report[name] or {}).get("feeders"):
+                return {"feeders": []}  # no feeder on this account
+        if problems:
+            report["errors"] = problems
+        return report

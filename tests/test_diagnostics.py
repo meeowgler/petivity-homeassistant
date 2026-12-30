@@ -40,6 +40,7 @@ async def test_diagnostics_are_anonymous(
     ):
         assert secret not in text, secret
 
+    assert diag["feeder"] == {"feeders": []}
     data = diag["data"]
     assert data["household_id"] == "household"
     assert set(data["machines"]) == {"monitor_1", "monitor_2"}

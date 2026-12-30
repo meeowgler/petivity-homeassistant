@@ -50,17 +50,32 @@ Copy `custom_components/petivity` into your Home Assistant `config/custom_compon
 
 ## Setup
 
-In Home Assistant: **Settings → Devices & services → Add integration → Purina Petivity**, then enter the **email and password** for your Petivity (Purina) account — the same ones you use in the Petivity app.
+In Home Assistant: **Settings → Devices & services → Add integration → Purina Petivity**, choose **Email and password**, and enter the ones for your Petivity (Purina) account — the same ones you use in the Petivity app.
 
 The integration signs in the way the app does (Purina's hosted login), stores the resulting session, and renews it on its own. If sign-in ever stops working — for example after a password change — Home Assistant raises a **re-authentication** prompt for the new password.
 
-> If your account uses **Sign in with Apple** or **Sign in with Google**, set a password on it first (in the Petivity app's account settings, or via "Forgot password" on the website), since this integration signs in with an email and password.
+> If your account uses **Sign in with Apple** or **Sign in with Google** and has no password, choose that option instead and follow [Sign in with cookies](#sign-in-with-cookies).
 
 > If Purina asks to confirm your identity with a code sent to your phone (its "Verify Your Identity" step), Home Assistant asks for that code after the password. Some accounts get a text message right away; others first choose between a voice call and a text message. The session is then renewed on its own, so the code is only needed again if Home Assistant ever asks you to sign in again.
 
+### Sign in with cookies
+
+For accounts that only use Apple or Google. You sign in with a browser and give the integration the session it gets:
+
+1. In a desktop browser, go to **https://api.petivity.com/** and sign in. The page may show little or nothing afterwards. That's expected; only the cookies matter.
+2. Open the developer tools (F12), then **Application** (Chrome, Edge) or **Storage** (Firefox) → **Cookies** → `https://api.petivity.com`.
+3. Copy the values of **`id_token`** and **`refresh_token`**.
+4. In Home Assistant, choose **Apple or Google, without a password** and paste both.
+
+The integration keeps this session renewed, but Petivity ends it after about a month. Home Assistant then asks you to sign in again: repeat the steps and paste the new values. With an email and password this isn't needed, so use those if you can.
+
+## Smart Feeder
+
+There are no feeder entities yet. If your account has a Petivity Smart Feeder, the diagnostics download (**Settings → Devices & services → Purina Petivity → ⋮ → Download diagnostics**) includes what Petivity reports about it: status, schedule, dispenses and meals. Names, serial numbers and Petivity IDs are removed. Posting that file in an issue helps to build the entities.
+
 ## Privacy
 
-Your email, password and the renewed session tokens are stored in Home Assistant's config entry, like any other integration credential, and the integration talks only to `auth.purina.com` (sign-in) and `api.petivity.com` (data). All of them are redacted from diagnostics downloads, which also replace every Petivity ID with an alias and redact names and serial numbers, so a diagnostics file attached to a public issue does not identify the account.
+Your email, password (or the two cookies) and the renewed session tokens are stored in Home Assistant's config entry, like any other integration credential, and the integration talks only to `auth.purina.com` (sign-in) and `api.petivity.com` (data). All of them are redacted from diagnostics downloads, which also replace every Petivity ID with an alias and redact names and serial numbers, so a diagnostics file attached to a public issue does not identify the account.
 
 ## Development
 

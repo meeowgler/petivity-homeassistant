@@ -27,6 +27,8 @@ from custom_components.petivity.api import (
 )
 from custom_components.petivity.purina_auth import PurinaAuth
 
+from .test_config_flow import _start
+
 AUTHORIZE = re.compile(r"auth\.purina\.com/authorize")
 IDENTIFIER = re.compile(r"/u/login/identifier")
 PASSWORD = re.compile(r"/u/login/password")
@@ -477,7 +479,7 @@ USER_INPUT = {"email": "cat@example.com", "password": "hunter2"}
 
 
 async def _submit_sign_in(hass: HomeAssistant) -> dict:
-    result = await hass.config_entries.flow.async_init("petivity", context={"source": "user"})
+    result = await _start(hass)
     return await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
 
 
@@ -486,7 +488,7 @@ async def test_timeout_signing_in_shows_cannot_connect(
 ) -> None:
     aioclient_mock.get(AUTHORIZE, exc=TimeoutError())
     result = await _submit_sign_in(hass)
-    assert result["step_id"] == "user"
+    assert result["step_id"] == "password"
     assert result["errors"] == {"base": "cannot_connect"}
 
 

@@ -10,7 +10,9 @@ including where an ID is used as a dictionary key.
 
 from __future__ import annotations
 
+import base64
 from dataclasses import asdict
+import re
 from typing import Any
 
 from homeassistant.core import HomeAssistant
@@ -60,8 +62,8 @@ def anonymize(value: Any, aliases: dict[str, str]) -> Any:
             new_key = aliases.get(key, key) if isinstance(key, str) else key
             if key in TO_REDACT:
                 out[new_key] = REDACTED if item is not None else None
-            elif key == "id" and isinstance(item, str):
-                out[new_key] = alias(item)
+            elif key in ("id", "catId") and item is not None:
+                out[new_key] = alias(str(item))
             else:
                 out[new_key] = anonymize(item, aliases)
         return out
@@ -72,13 +74,86 @@ def anonymize(value: Any, aliases: dict[str, str]) -> Any:
     return value
 
 
+# A value or word that cannot identify anyone: a date, a time, a version (at most
+# three numbers, because four would be an IP address).
+_PLAIN = re.compile(
+    r"\d{4}-\d\d-\d\d(T\d\d:\d\d(:\d\d(\.\d+)?)?(Z|[+-]\d\d:?\d\d)?)?"
+    r"|\d\d?:\d\d(:\d\d(\.\d+)?)?"
+    r"|v?\d{1,3}(\.\d{1,5}){1,2}"
+)
+_HEX_ID = re.compile(r"[A-Fa-f]{8,}")
+
+
+def _is_petivity_id(word: str) -> bool:
+    """Whether a word is base64 of "Type:id", which can be letters only."""
+    try:
+        decoded = base64.urlsafe_b64decode(word + "=" * (-len(word) % 4))
+    except ValueError:
+        return False
+    return re.match(rb"[A-Za-z]+:", decoded) is not None
+
+
+def scrub(text: str, names: set[str]) -> str:
+    """Keep the plain words of a text and hide what could be an ID or a name.
+
+    Error messages and status texts come from Petivity as they are. Words made
+    of letters stay readable, so an error still names its field. Anything with
+    a digit in it (serial numbers, MAC addresses, tokens), email addresses,
+    IDs and the names on the account become ``...``.
+    """
+    if _PLAIN.fullmatch(text):
+        return text
+    for name in sorted(names, key=len, reverse=True):
+        text = re.sub(rf"(?<!\w){re.escape(name)}(?!\w)", "...", text, flags=re.IGNORECASE)
+
+    def word(match: re.Match[str]) -> str:
+        raw = match[0]
+        core = raw.strip("\"'`.,;:!?()[]{}<>")
+        if not core or _PLAIN.fullmatch(core):
+            return raw
+        if (
+            re.fullmatch(r"[^\W\d]+([-/.'][^\W\d]+)*", core)
+            and not _HEX_ID.fullmatch(core.replace("-", ""))
+            and not _is_petivity_id(core)
+        ):
+            return raw
+        return raw.replace(core, "...")
+
+    return re.sub(r"\S+", word, text)
+
+
+def _scrub_all(value: Any, names: set[str], aliases: dict[str, str]) -> Any:
+    """Scrub every text in an anonymized value, leaving the aliases readable."""
+    if isinstance(value, dict):
+        return {key: _scrub_all(item, names, aliases) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_scrub_all(item, names, aliases) for item in value]
+    if isinstance(value, str) and value != REDACTED and value not in aliases.values():
+        return scrub(value, names)[:300]
+    return value
+
+
+def _names(value: Any) -> set[str]:
+    """Collect every name on the account, to remove it from texts."""
+    if isinstance(value, dict):
+        own = {value["name"]} if isinstance(value.get("name"), str) and value["name"] else set()
+        return own.union(*(_names(item) for item in value.values()))
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_names(item) for item in value))
+    return set()
+
+
 async def async_get_config_entry_diagnostics(
     hass: HomeAssistant, entry: PetivityConfigEntry
 ) -> dict[str, Any]:
     """Return anonymized diagnostics for a config entry."""
-    data = entry.runtime_data.data
+    coordinator = entry.runtime_data
+    data = coordinator.data
     aliases = _aliases(data)
+    feeder = await coordinator.client.async_get_feeder_report()
+    names = _names(feeder) | _names(data.machines) | _names(data.cats)
     return {
         "entry": anonymize(dict(entry.data), aliases),
         "data": anonymize(asdict(data), aliases),
+        "feeder": _scrub_all(anonymize(feeder, aliases), names, aliases),
     }

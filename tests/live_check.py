@@ -26,6 +26,7 @@ import aiohttp  # noqa: E402
 
 from petivity import coordinator as coord  # noqa: E402
 from petivity.api import PetivityClient, jwt_expiry  # noqa: E402
+from petivity.cookie_auth import CookieAuth  # noqa: E402
 from petivity.binary_sensor import MACHINE_BINARY_SENSORS  # noqa: E402
 from petivity.sensor import CAT_WEIGHT, COUNT_SENSORS, LATEST_SENSORS, MACHINE_SENSORS  # noqa: E402
 
@@ -40,17 +41,18 @@ async def main() -> None:
         refresh_token = os.environ["PETIVITY_REFRESH_TOKEN"]
 
     async with aiohttp.ClientSession() as session:
-        client = PetivityClient(session, id_token, refresh_token)
-        exp = datetime.fromtimestamp(jwt_expiry(client.id_token), timezone.utc)
+        auth = CookieAuth(session, id_token, refresh_token)
+        client = PetivityClient(session, auth, auth)
+        exp = datetime.fromtimestamp(jwt_expiry(auth.id_token), timezone.utc)
         print(f"id_token expires {exp:%Y-%m-%d %H:%M:%S} UTC")
         household = await client.async_get_household()
         start = datetime.combine(datetime.now().date(), time.min).astimezone()
         events = await client.async_get_events(start, datetime.now(timezone.utc))
-        renewed = client.id_token != id_token
-        print(f"session renewed: {renewed}; refresh token changed: {client.refresh_token != refresh_token}")
+        renewed = auth.id_token != id_token
+        print(f"session renewed: {renewed}; refresh token changed: {auth.refresh_token != refresh_token}")
         if jar_path:
             Path(jar_path).write_text(
-                json.dumps({"id_token": client.id_token, "refresh_token": client.refresh_token})
+                json.dumps({"id_token": auth.id_token, "refresh_token": auth.refresh_token})
             )
 
     # Reuse the coordinator's aggregation without a running Home Assistant.

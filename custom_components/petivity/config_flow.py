@@ -26,6 +26,7 @@ from .api import (
     PetivityError,
     PetivityMfaCodeError,
     PetivityMfaRequired,
+    jwt_expiry,
 )
 from .const import (
     CONF_DPOP_KEY,
@@ -35,6 +36,7 @@ from .const import (
     CONF_REFRESH_TOKEN,
     DOMAIN,
 )
+from .cookie_auth import CookieAuth
 from .purina_auth import PurinaAuth
 
 _LOGGER = logging.getLogger(__name__)
@@ -54,6 +56,17 @@ def _schema(defaults: Mapping[str, Any] | None = None) -> vol.Schema:
             ),
         }
     )
+
+
+COOKIE_SCHEMA = vol.Schema(
+    {
+        vol.Required(CONF_ID_TOKEN): TextSelector(TextSelectorConfig(type=TextSelectorType.PASSWORD)),
+        vol.Required(CONF_REFRESH_TOKEN): TextSelector(
+            TextSelectorConfig(type=TextSelectorType.PASSWORD)
+        ),
+    }
+)
+COOKIE_PLACEHOLDERS = {"login_url": "https://api.petivity.com/"}
 
 
 class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
@@ -140,6 +153,54 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_user(
         self, user_input: dict[str, Any] | None = None
     ) -> ConfigFlowResult:
+        """Choose how to sign in."""
+        return self.async_show_menu(step_id="user", menu_options=["password", "cookies"])
+
+    async def async_step_cookies(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Sign in with two browser cookies, for an account without a password."""
+        errors: dict[str, str] = {}
+        if user_input is not None:
+            errors, household_id, data = await self._validate_cookies(user_input)
+            if not errors:
+                return await self._finish(household_id, data)
+        return self.async_show_form(
+            step_id="cookies",
+            data_schema=COOKIE_SCHEMA,
+            errors=errors,
+            description_placeholders=COOKIE_PLACEHOLDERS,
+        )
+
+    async def _validate_cookies(
+        self, user_input: dict[str, Any]
+    ) -> tuple[dict[str, str], str | None, dict[str, str]]:
+        """Return (errors, household id, data to store) for a pair of cookies."""
+        session = async_create_clientsession(
+            self.hass, auto_cleanup=False, cookie_jar=aiohttp.DummyCookieJar()
+        )
+        auth = CookieAuth(session, user_input[CONF_ID_TOKEN], user_input[CONF_REFRESH_TOKEN])
+        try:
+            if not jwt_expiry(auth.id_token):
+                # Petivity answers a mangled token with HTTP 500, so stop here.
+                return {"base": "invalid_cookies"}, None, {}
+            # Renew at once: it proves the refresh token works too.
+            await auth.async_id_token(force=True)
+            household = await PetivityClient(session, auth, auth).async_get_household()
+        except PetivityAuthError:
+            return {"base": "invalid_cookies"}, None, {}
+        except PetivityError:
+            _LOGGER.exception("Could not reach Petivity")
+            return {"base": "cannot_connect"}, None, {}
+        finally:
+            session.detach()
+        data = {CONF_ID_TOKEN: auth.id_token, CONF_REFRESH_TOKEN: auth.refresh_token}
+        return {}, household["id"], data
+
+    async def async_step_password(
+        self, user_input: dict[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        """Sign in with the email and password."""
         errors: dict[str, str] = {}
         if user_input is not None:
             errors, household_id, data = await self._validate(user_input)
@@ -147,10 +208,17 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
                 return await self._mfa_step()
             if not errors:
                 return await self._finish(household_id, data)
-        return self.async_show_form(step_id="user", data_schema=_schema(user_input), errors=errors)
+        return self.async_show_form(step_id="password", data_schema=_schema(user_input), errors=errors)
 
-    async def async_step_reauth(self, entry_data: Mapping[str, Any]) -> ConfigFlowResult:
-        return await self.async_step_reauth_confirm()
+    async def async_step_reauth(
+        self, entry_data: Mapping[str, Any] | None = None
+    ) -> ConfigFlowResult:
+        # Reopening the menu calls this step without data, so read the entry.
+        if CONF_EMAIL in self._get_reauth_entry().data:
+            return await self.async_step_reauth_confirm()
+        return self.async_show_menu(
+            step_id="reauth", menu_options=["cookies", "reauth_confirm"]
+        )
 
     async def async_step_reauth_confirm(
         self, user_input: dict[str, Any] | None = None

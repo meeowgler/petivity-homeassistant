@@ -33,13 +33,23 @@ from .conftest import HOUSEHOLD
 USER_INPUT = {CONF_EMAIL: "cat@example.com", CONF_PASSWORD: "hunter2"}
 
 
+async def _start(hass: HomeAssistant, method: str = "password") -> dict:
+    """Open the setup dialog and choose how to sign in."""
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    assert result["type"] is FlowResultType.MENU
+    assert result["menu_options"] == ["password", "cookies"]
+    return await hass.config_entries.flow.async_configure(
+        result["flow_id"], {"next_step_id": method}
+    )
+
+
 async def test_user_flow_creates_entry(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     mock_auth.id_token = "fresh.id.token"
     mock_auth.refresh_token = "fresh-refresh"
     mock_auth.dpop_key_pem = "fresh-pem"
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     assert result["type"] is FlowResultType.FORM
 
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
@@ -75,7 +85,7 @@ async def test_validation_uses_own_detached_session(
             "custom_components.petivity.config_flow.PurinaAuth", return_value=mock_auth
         ) as auth_cls,
     ):
-        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await _start(hass)
         await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
 
     assert len(created) == 1
@@ -90,7 +100,7 @@ async def test_user_flow_invalid_auth(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     mock_auth.async_login.side_effect = PetivityAuthError("no")
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "invalid_auth"}
@@ -100,7 +110,7 @@ async def test_user_flow_cannot_connect(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     mock_client.async_get_household.side_effect = PetivityConnectionError("down")
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     assert result["type"] is FlowResultType.FORM
     assert result["errors"] == {"base": "cannot_connect"}
@@ -113,7 +123,7 @@ async def test_user_flow_already_configured(
     config_entry: MockConfigEntry,
 ) -> None:
     config_entry.add_to_hass(hass)
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "already_configured"
@@ -152,7 +162,7 @@ async def test_password_field_is_masked(
     hass: HomeAssistant, mock_auth: MagicMock, config_entry: MockConfigEntry
 ) -> None:
     """The password is typed into a masked field on both forms."""
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     assert _password_is_masked(result)
 
     config_entry.add_to_hass(hass)
@@ -176,7 +186,7 @@ async def test_user_flow_with_phone_code(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     _ask_for_code(mock_auth)
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     assert result["type"] is FlowResultType.FORM
     assert result["step_id"] == "mfa_method"
@@ -198,7 +208,7 @@ async def test_method_defaults_to_voice(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     _ask_for_code(mock_auth)
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {})
     mock_auth.async_send_code.assert_awaited_once_with("voice")
@@ -209,7 +219,7 @@ async def test_wrong_code_shows_error(
 ) -> None:
     _ask_for_code(mock_auth)
     mock_auth.async_verify_code.side_effect = [PetivityMfaCodeError("no"), None]
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"method": "sms"})
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": "000000"})
@@ -224,7 +234,7 @@ async def test_code_not_sent_shows_error(
 ) -> None:
     _ask_for_code(mock_auth)
     mock_auth.async_send_code.side_effect = PetivityConnectionError("no voice")
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], {"method": "voice"})
     assert result["step_id"] == "mfa_method"
@@ -235,7 +245,7 @@ async def test_closing_the_flow_drops_the_waiting_sign_in(
     hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
 ) -> None:
     _ask_for_code(mock_auth)
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     hass.config_entries.flow.async_abort(result["flow_id"])
     mock_auth.async_cancel_mfa.assert_called_once()
@@ -268,7 +278,7 @@ async def test_code_already_sent_skips_the_method_step(
 ) -> None:
     _ask_for_code(mock_auth)
     mock_auth.mfa_code_sent = True
-    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await _start(hass)
     result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     assert result["step_id"] == "mfa_code"
     mock_auth.async_send_code.assert_not_awaited()
@@ -308,7 +318,7 @@ async def test_cancelled_sign_in_detaches_the_session(
     with patch(
         "custom_components.petivity.config_flow.async_create_clientsession", side_effect=capture
     ):
-        result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+        result = await _start(hass)
         with pytest.raises(asyncio.CancelledError):
             await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
     [session] = created

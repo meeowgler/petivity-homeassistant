@@ -22,6 +22,7 @@ from .const import (
     EVENT_LOOKBACK,
     SCAN_INTERVAL,
 )
+from .cookie_auth import CookieAuth
 from .purina_auth import PurinaAuth
 
 _LOGGER = logging.getLogger(__name__)
@@ -139,7 +140,7 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
         hass: HomeAssistant,
         entry: PetivityConfigEntry,
         client: PetivityClient,
-        auth: PurinaAuth,
+        auth: PurinaAuth | CookieAuth,
     ) -> None:
         super().__init__(
             hass,

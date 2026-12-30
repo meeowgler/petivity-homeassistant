@@ -3,6 +3,30 @@
     "step": {
       "user": {
         "title": "Connect to Petivity",
+        "description": "How do you sign in to the Petivity app?",
+        "menu_options": {
+          "password": "Email and password",
+          "cookies": "Apple or Google, without a password"
+        }
+      },
+      "reauth": {
+        "title": "Petivity sign-in expired",
+        "description": "Petivity no longer accepts the stored cookies.",
+        "menu_options": {
+          "cookies": "Paste new cookies",
+          "reauth_confirm": "Use an email and password instead"
+        }
+      },
+      "cookies": {
+        "title": "Sign in with cookies",
+        "description": "Sign in at {login_url} in a desktop browser. Open the developer tools (F12), then Application (Chrome, Edge) or Storage (Firefox) > Cookies > {login_url}, and copy the values of the `id_token` and `refresh_token` cookies. The page itself may show little or nothing. Expect to do this again about once a month.",
+        "data": {
+          "id_token": "id_token cookie",
+          "refresh_token": "refresh_token cookie"
+        }
+      },
+      "password": {
+        "title": "Connect to Petivity",
         "description": "Sign in with the email and password for your Petivity (Purina) account — the same ones the Petivity app uses. Home Assistant keeps the session renewed on its own.",
         "data": {
           "email": "Email address",
@@ -34,6 +58,7 @@
     },
     "error": {
       "invalid_auth": "Petivity did not accept that email and password.",
+      "invalid_cookies": "Petivity did not accept these cookies. Sign in again and copy both right away.",
       "cannot_connect": "Could not reach Petivity.",
       "invalid_code": "Purina did not accept that code. Check it and try again.",
       "code_not_sent": "Purina could not send the code. Try the other method, or try again later."
