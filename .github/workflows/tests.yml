@@ -14,4 +14,8 @@ jobs:
         with:
           python-version: "3.14"
       - run: pip install -r requirements_test.txt
+      # habluetooth comes in without a version limit; use the one Home Assistant pins.
+      - run: |
+          constraints=$(python -c 'import importlib.util as u; print(u.find_spec("homeassistant").submodule_search_locations[0])')/package_constraints.txt
+          pip install -c "$constraints" habluetooth
       - run: pytest -v
