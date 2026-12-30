@@ -54,7 +54,7 @@ The integration signs in the way the app does (Purina's hosted login), stores th
 
 > If your account uses **Sign in with Apple** or **Sign in with Google**, set a password on it first (in the Petivity app's account settings, or via "Forgot password" on the website), since this integration signs in with an email and password.
 
-> If Purina asks to confirm your identity with a code sent to your phone (its "Verify Your Identity" step), Home Assistant shows a second step after the password: choose a voice call or a text message, then enter the code. The session is then renewed on its own, so the code is only needed again if Home Assistant ever asks you to sign in again.
+> If Purina asks to confirm your identity with a code sent to your phone (its "Verify Your Identity" step), Home Assistant asks for that code after the password. Some accounts get a text message right away; others first choose between a voice call and a text message. The session is then renewed on its own, so the code is only needed again if Home Assistant ever asks you to sign in again.
 
 ## Privacy
 
