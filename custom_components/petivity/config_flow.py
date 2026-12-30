@@ -142,7 +142,7 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors, household_id, data = await self._validate(user_input)
             if errors.get("base") == MFA:
-                return await self.async_step_mfa_method()
+                return await self._mfa_step()
             if not errors:
                 return await self._finish(household_id, data)
         return self.async_show_form(step_id="user", data_schema=_schema(user_input), errors=errors)
@@ -157,7 +157,7 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
         if user_input is not None:
             errors, household_id, data = await self._validate(user_input)
             if errors.get("base") == MFA:
-                return await self.async_step_mfa_method()
+                return await self._mfa_step()
             if not errors:
                 return await self._finish(household_id, data)
         return self.async_show_form(
@@ -165,6 +165,12 @@ class PetivityConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=_schema(self._get_reauth_entry().data),
             errors=errors,
         )
+
+    async def _mfa_step(self) -> ConfigFlowResult:
+        """Ask how to send the code, or for the code if Purina already sent it."""
+        if self._mfa is not None and self._mfa[0].mfa_code_sent:
+            return await self.async_step_mfa_code()
+        return await self.async_step_mfa_method()
 
     async def async_step_mfa_method(
         self, user_input: dict[str, Any] | None = None

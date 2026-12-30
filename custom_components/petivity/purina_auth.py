@@ -158,7 +158,7 @@ def _form(page: str) -> tuple[str | None, dict[str, str], set[str], dict[str, li
     """
     match = re.search(r"<form\b([^>]*)>(.*?)</form>", page, re.S | re.I)
     if not match:
-        return None, {}, set(), {}
+        return _script_form(page)
     action = re.search(r'action="([^"]*)"', match.group(1))
     hidden: dict[str, str] = {}
     names: set[str] = set()
@@ -175,6 +175,26 @@ def _form(page: str) -> tuple[str | None, dict[str, str], set[str], dict[str, li
         elif kind == "radio":
             radios.setdefault(name, []).append(attrs.get("value", ""))
     return (html_lib.unescape(action.group(1)) if action else None), hidden, names, radios
+
+
+def _script_form(page: str) -> tuple[None, dict[str, str], set[str], dict[str, list[str]]]:
+    """Read the text message code page, which draws its form with a script.
+
+    It carries no ``<form>``, only the ``universal_login_context`` that the
+    email and password pages have. Same return value as ``_form``.
+    """
+    try:
+        context = _login_context(page)
+        state = _transaction_state(context)
+    except PetivityConnectionError:
+        return None, {}, set(), {}
+    screen = context.get("screen") or {}
+    if screen.get("name") != "mfa-sms-challenge":
+        return None, {}, set(), {}
+    names = {"state", "code"}
+    if (screen.get("data") or {}).get("show_remember_device"):
+        names.add("rememberBrowser")
+    return None, {"state": state}, names, {}
 
 
 def _is_mfa(url: str) -> bool:
@@ -238,6 +258,11 @@ class PurinaAuth:
     def dpop_key_pem(self) -> str | None:
         """The DPoP private key, to persist alongside the refresh token."""
         return _dump_key(self._key) if self._key is not None else None
+
+    @property
+    def mfa_code_sent(self) -> bool:
+        """Whether Purina already sent a code, without asking how to send it."""
+        return self._pending is not None and "code" in _form(self._pending.page)[2]
 
     async def async_login(self, *, interactive: bool = False) -> None:
         """Sign in with the email and password (used by the config flow).

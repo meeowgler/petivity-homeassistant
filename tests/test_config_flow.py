@@ -164,6 +164,7 @@ async def test_password_field_is_masked(
 
 def _ask_for_code(mock_auth: MagicMock) -> None:
     mock_auth.async_login.side_effect = PetivityMfaRequired("phone")
+    mock_auth.mfa_code_sent = False
     mock_auth.async_send_code = AsyncMock()
     mock_auth.async_verify_code = AsyncMock()
     mock_auth.async_cancel_mfa = MagicMock()
@@ -255,6 +256,38 @@ async def test_reauth_with_phone_code(
     assert result["type"] is FlowResultType.ABORT
     assert result["reason"] == "reauth_successful"
     assert config_entry.data[CONF_ID_TOKEN] == "after.code.token"
+    await hass.async_block_till_done()
+    assert await hass.config_entries.async_unload(config_entry.entry_id)
+    await hass.async_block_till_done()
+
+
+async def test_code_already_sent_skips_the_method_step(
+    hass: HomeAssistant, mock_auth: MagicMock, mock_client: MagicMock
+) -> None:
+    _ask_for_code(mock_auth)
+    mock_auth.mfa_code_sent = True
+    result = await hass.config_entries.flow.async_init(DOMAIN, context={"source": SOURCE_USER})
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
+    assert result["step_id"] == "mfa_code"
+    mock_auth.async_send_code.assert_not_awaited()
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": "123456"})
+    assert result["type"] is FlowResultType.CREATE_ENTRY
+
+
+async def test_reauth_code_already_sent_skips_the_method_step(
+    hass: HomeAssistant,
+    mock_auth: MagicMock,
+    mock_client: MagicMock,
+    config_entry: MockConfigEntry,
+) -> None:
+    config_entry.add_to_hass(hass)
+    _ask_for_code(mock_auth)
+    mock_auth.mfa_code_sent = True
+    result = await config_entry.start_reauth_flow(hass)
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], USER_INPUT)
+    assert result["step_id"] == "mfa_code"
+    result = await hass.config_entries.flow.async_configure(result["flow_id"], {"code": "123456"})
+    assert result["reason"] == "reauth_successful"
     await hass.async_block_till_done()
     assert await hass.config_entries.async_unload(config_entry.entry_id)
     await hass.async_block_till_done()

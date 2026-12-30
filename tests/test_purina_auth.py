@@ -381,3 +381,90 @@ async def test_mfa_error_status_without_code_page_fails(
     with pytest.raises(PetivityAuthError) as err:
         await auth.async_verify_code("123456")
     assert not isinstance(err.value, PetivityMfaCodeError)
+
+
+# --- A text message sent right after the password -----------------------------
+
+
+def _sms_page(state: str = "s2", remember: bool = True, error: str | None = None) -> str:
+    """Purina's text message code page: no <form>, only the login context."""
+    context = {
+        "screen": {"name": "mfa-sms-challenge", "data": {"show_remember_device": remember}},
+        "transaction": {"state": state, "errors": [{"code": error}] if error else []},
+    }
+    ctx = base64.b64encode(json.dumps(context).encode()).decode()
+    return (
+        "<html><script>window.universal_login_context="
+        f'JSON.parse(new TextDecoder("utf-8").decode(Uint8Array.from(atob("{ctx}"), '
+        "c => c.charCodeAt(0))));</script></html>"
+    )
+
+
+def _mock_sms_first(aioclient_mock: AiohttpClientMocker, remember: bool = True) -> None:
+    aioclient_mock.get(AUTHORIZE, text=_page())
+    aioclient_mock.post(
+        IDENTIFIER,
+        status=302,
+        headers={"Location": "https://auth.purina.com/u/login/password?state=s1"},
+    )
+    aioclient_mock.get(PASSWORD, text=_page())
+    aioclient_mock.post(
+        PASSWORD,
+        status=302,
+        headers={"Location": "https://auth.purina.com/u/mfa-sms-challenge?state=s2"},
+    )
+    aioclient_mock.get(SMS, text=_sms_page(remember=remember))
+
+
+@pytest.mark.parametrize("remember", [True, False])
+async def test_code_sent_right_after_the_password(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker, remember: bool
+) -> None:
+    idt = _jwt(time.time() + 86400)
+    _mock_sms_first(aioclient_mock, remember)
+    aioclient_mock.post(SMS, status=302, headers=CODE_REDIRECT)
+    aioclient_mock.post(TOKEN, json={"id_token": idt, "refresh_token": "rt-sms"})
+    auth = _auth(hass)
+    assert not auth.mfa_code_sent
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    assert auth.mfa_code_sent
+    await auth.async_verify_code("123456")
+    [answer] = _posts(aioclient_mock, "mfa-sms-challenge")
+    assert "code=123456" in answer and "state=s2" in answer
+    assert ("rememberBrowser=true" in answer) is remember
+    assert auth.id_token == idt
+    assert auth.refresh_token == "rt-sms"
+    assert not auth.mfa_code_sent
+
+
+async def test_wrong_text_message_code_can_be_retried(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    _mock_sms_first(aioclient_mock)
+    aioclient_mock.post(
+        SMS,
+        side_effect=_responses(
+            {"status": 400, "text": _sms_page("s3", error="invalid-code")},
+            {"status": 302, "headers": CODE_REDIRECT},
+        ),
+    )
+    aioclient_mock.post(TOKEN, json={"id_token": _jwt(time.time() + 86400), "refresh_token": "rt"})
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    with pytest.raises(PetivityMfaCodeError):
+        await auth.async_verify_code("000000")
+    await auth.async_verify_code("123456")
+    assert "state=s3" in _posts(aioclient_mock, "mfa-sms-challenge")[1]
+    assert auth.refresh_token == "rt"
+
+
+async def test_method_page_is_not_a_code_page(
+    hass: HomeAssistant, aioclient_mock: AiohttpClientMocker
+) -> None:
+    _mock_mfa_pages(aioclient_mock)
+    auth = _auth(hass)
+    with pytest.raises(PetivityMfaRequired):
+        await auth.async_login(interactive=True)
+    assert not auth.mfa_code_sent
