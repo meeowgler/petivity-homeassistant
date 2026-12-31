@@ -48,7 +48,7 @@ With a Smart Feeder, each cat also gets:
 |---|---|
 | Kibble | How full the feeder is, as Petivity reports it (for example `LOW`) |
 | Next dispense | From the feeder's schedule. Its times carry no time zone, so Home Assistant's is used |
-| Last dispense, Last dispense weight | The last scheduled dispense that worked, kept across midnight and restarts |
+| Last dispense, Last dispense weight | The last scheduled dispense that worked, kept across midnight and restarts. Feeding by hand doesn't show up here |
 | Jammed, Tipped over, Battery warning | |
 | Battery | Unknown on wall power without batteries |
 | Connectivity, Power mode, Wi-Fi signal | Diagnostic |
