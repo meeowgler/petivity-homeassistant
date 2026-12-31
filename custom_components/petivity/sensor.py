@@ -255,8 +255,7 @@ DISPENSE_SENSORS: tuple[LatestSensorDescription, ...] = (
     LatestSensorDescription(
         key="last_dispense_weight",
         translation_key="last_dispense_weight",
-        device_class=SensorDeviceClass.WEIGHT,
-        native_unit_of_measurement=UnitOfMass.GRAMS,
+        # No unit: a portion that weighed 12 g on a scale read 4.8.
         suggested_display_precision=1,
         value_fn=lambda d: (d or {}).get("weight"),
     ),

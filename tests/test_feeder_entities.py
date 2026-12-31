@@ -152,6 +152,8 @@ async def test_feeder_entities(
         "next_dispense": "2026-12-03T12:00:00+00:00",
     }
     assert {k: _state(hass, "sensor", f"{FEEDER}_{k}").state for k in expected} == expected
+    weight = _state(hass, "sensor", f"{FEEDER}_last_dispense_weight")
+    assert "unit_of_measurement" not in weight.attributes
     flags = {"connected": "on", "jam": "off", "tipped": "on", "battery_warning": "off"}
     assert {k: _state(hass, "binary_sensor", f"{FEEDER}_{k}").state for k in flags} == flags
     [device] = [
