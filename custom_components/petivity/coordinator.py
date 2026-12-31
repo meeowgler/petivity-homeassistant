@@ -68,6 +68,8 @@ class PetivityData:
     feeder_last_dispense: dict[str, dict[str, Any]] = field(default_factory=dict)
     cat_last_meal: dict[str, dict[str, Any]] = field(default_factory=dict)
     cat_eaten_today: dict[str, float] = field(default_factory=dict)
+    # Grams of today's meals that are not credited to any cat.
+    unidentified_today: float | None = None
 
 
 def _add(counts: DailyCounts, cls: dict[str, Any]) -> None:
@@ -197,6 +199,27 @@ def eaten_on(cat: dict[str, Any], day: date) -> float | None:
         if node.get("date") == day.isoformat():
             return node.get("consumptionAmountGrams")
     return None
+
+
+def unidentified_on(meals: list[dict[str, Any]], day: date) -> float:
+    """Return the grams eaten on a local day in meals without an identified cat.
+
+    A meal with at least one known cat is left out: Petivity only reports its
+    total, so the unknown cat's share is not known.
+    """
+    total = 0.0
+    for meal in meals:
+        started = parse_time(meal.get("startTime"))
+        if started is None or dt_util.as_local(started).date() != day:
+            continue
+        cls = meal.get("normalisedClassifications") or {}
+        eaters = cls.get("individualConsumptions") or []
+        if any(eater.get("catId") for eater in eaters):
+            continue
+        if eaters and not any(eater.get("isCat") for eater in eaters):
+            continue
+        total += cls.get("totalConsumptionAmount") or 0
+    return total
 
 
 class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
@@ -368,8 +391,11 @@ class PetivityCoordinator(DataUpdateCoordinator[PetivityData]):
             if dispense := last_dispense(feeder):
                 self._last_dispense[feeder_id] = dispense
         data.feeder_last_dispense = dict(self._last_dispense)
-        data.cat_last_meal = last_meals(_nodes(feeding.get("consumptionEvents")))
+        meals = _nodes(feeding.get("consumptionEvents"))
+        data.cat_last_meal = last_meals(meals)
         today = dt_util.now().date()
+        if feeding.get("consumptionEvents") is not None:
+            data.unidentified_today = unidentified_on(meals, today)
         for cat in feeding.get("cats") or []:
             if (grams := eaten_on(cat, today)) is not None:
                 data.cat_eaten_today[cat["id"]] = grams
