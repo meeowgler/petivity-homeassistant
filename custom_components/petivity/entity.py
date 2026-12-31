@@ -112,8 +112,12 @@ def add_with_feeder(
     async_add_entities: AddConfigEntryEntitiesCallback,
     for_feeder: Callable[[str], Iterable[Entity]],
     for_cat: Callable[[str], Iterable[Entity]] = lambda _: (),
+    for_first_feeder: Callable[[str], Iterable[Entity]] = lambda _: (),
 ) -> None:
-    """Add the feeder entities, now or once Petivity first answers about a feeder."""
+    """Add the feeder entities, now or once Petivity first answers about a feeder.
+
+    ``for_first_feeder`` is for what Petivity reports for all feeders together.
+    """
     coordinator = entry.runtime_data
     known: set[str] = set()
 
@@ -125,6 +129,7 @@ def add_with_feeder(
         entities = [entity for feeder_id in new for entity in for_feeder(feeder_id)]
         if not known:
             entities += [entity for cat_id in data.cats for entity in for_cat(cat_id)]
+            entities += for_first_feeder(next(iter(data.feeders)))
         known.update(new)
         async_add_entities(entities)
 

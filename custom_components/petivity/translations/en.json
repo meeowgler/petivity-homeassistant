@@ -128,7 +128,8 @@
       "last_dispense_weight": { "name": "Last dispense weight" },
       "last_meal": { "name": "Last meal" },
       "last_meal_amount": { "name": "Last meal amount" },
-      "eaten_today": { "name": "Eaten today" }
+      "eaten_today": { "name": "Eaten today" },
+      "unidentified_today": { "name": "Unidentified food today" }
     }
   }
 }

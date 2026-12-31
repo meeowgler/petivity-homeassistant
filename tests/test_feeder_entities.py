@@ -20,10 +20,10 @@ from pytest_homeassistant_custom_component.test_util.aiohttp import AiohttpClien
 
 from custom_components.petivity.api import GRAPHQL_URL, PetivityConnectionError
 from custom_components.petivity.const import DOMAIN, SCAN_INTERVAL
-from custom_components.petivity.coordinator import next_dispense
+from custom_components.petivity.coordinator import next_dispense, unidentified_on
 from homeassistant.util import dt as dt_util
 
-from .conftest import CAT_TOM, CAT_ZOE, MACHINE_A
+from .conftest import CAT_TOM, CAT_ZOE, HOUSEHOLD, MACHINE_A
 from .test_api import _client
 
 FEEDER = "RmVlZGVyOmFiY2Q="
@@ -342,3 +342,55 @@ async def test_client_feeding(hass: HomeAssistant, aioclient_mock: AiohttpClient
     answer({"feeders": None}, errors=[{"message": "no feeders today"}])
     with pytest.raises(PetivityConnectionError, match="no feeders today"):
         await client.async_get_feeding(now, now.date())
+
+
+UNIDENTIFIED = f"{HOUSEHOLD['id']}_unidentified_today"
+
+
+async def test_unidentified_food(
+    hass: HomeAssistant, freezer: FrozenDateTimeFactory, feeding: dict, config_entry: MockConfigEntry
+) -> None:
+    """Only meals without a known cat count, and labeling one takes it out again."""
+    edges = feeding["consumptionEvents"]["edges"]
+    edges += [
+        # 11:30 PM the day before in New York, but the same day in UTC.
+        _meal("m1", "2026-12-02T04:30:00+00:00", 7.0, None),
+        # One of the two cats is known: no telling how much the other ate.
+        _meal("m0", "2026-12-02T14:00:00+00:00", 6.0, CAT_TOM, None),
+    ]
+    await _setup(hass, config_entry)
+    state = _state(hass, "sensor", UNIDENTIFIED)
+    assert state.state == "9.0"
+    assert state.attributes["last_reset"] == "2026-12-02T00:00:00-05:00"
+
+    edges[0] = _meal("m4", "2026-12-02T21:10:00.100000+00:00", 9.0, CAT_ZOE)
+    await _poll(hass, freezer)
+    assert _state(hass, "sensor", UNIDENTIFIED).state == "0.0"
+
+
+async def test_unidentified_food_unknown_without_meals_answer(
+    hass: HomeAssistant, feeding: dict, config_entry: MockConfigEntry
+) -> None:
+    feeding["consumptionEvents"] = None
+    await _setup(hass, config_entry)
+    assert _state(hass, "sensor", UNIDENTIFIED).state == STATE_UNKNOWN
+
+
+async def test_unidentified_food_once_for_two_feeders(
+    hass: HomeAssistant, feeding: dict, config_entry: MockConfigEntry
+) -> None:
+    feeding["feeders"].append({**feeding["feeders"][0], "id": "RmVlZGVyOmVmZ2g="})
+    await _setup(hass, config_entry)
+    assert _state(hass, "sensor", UNIDENTIFIED).state == "9.0"
+    entries = er.async_entries_for_config_entry(er.async_get(hass), config_entry.entry_id)
+    assert sum(e.unique_id.endswith("_unidentified_today") for e in entries) == 1
+
+
+def test_unidentified_skips_what_was_not_a_cat_or_not_measured() -> None:
+    day = dt_util.parse_date("2026-12-02")
+    dog = _meal("d", NOW, 5.0, None)["node"]
+    dog["normalisedClassifications"]["individualConsumptions"][0]["isCat"] = False
+    pending = {"id": "p", "startTime": NOW, "normalisedClassifications": None}
+    nobody = _meal("n", NOW, 2.5)["node"]
+    assert unidentified_on([dog, pending], day) == 0
+    assert unidentified_on([nobody], day) == 2.5

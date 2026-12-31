@@ -289,6 +289,16 @@ EATEN_TODAY = SensorEntityDescription(
     suggested_display_precision=1,
 )
 
+UNIDENTIFIED_TODAY = SensorEntityDescription(
+    key="unidentified_today",
+    translation_key="unidentified_today",
+    device_class=SensorDeviceClass.WEIGHT,
+    native_unit_of_measurement=UnitOfMass.GRAMS,
+    # Goes down again when a meal is labeled in the app.
+    state_class=SensorStateClass.TOTAL,
+    suggested_display_precision=1,
+)
+
 
 async def async_setup_entry(
     hass: HomeAssistant,
@@ -319,6 +329,7 @@ async def async_setup_entry(
             *(CatMealSensor(coordinator, cat_id, d) for d in MEAL_SENSORS),
             CatEatenSensor(coordinator, cat_id),
         ],
+        lambda feeder_id: [UnidentifiedFoodSensor(coordinator, feeder_id)],
     )
 
 
@@ -508,6 +519,28 @@ class CatEatenSensor(PetivityCatMealEntity, SensorEntity):
     @property
     def native_value(self) -> float | None:
         return self.coordinator.data.cat_eaten_today.get(self.cat_id)
+
+    @property
+    def last_reset(self) -> datetime:
+        return dt_util.start_of_local_day()
+
+
+class UnidentifiedFoodSensor(PetivityFeederEntity, SensorEntity):
+    """What was eaten since local midnight without Petivity knowing by which cat.
+
+    Meals do not say which feeder they came from, so there is one sensor for
+    the household. It sits on the first feeder.
+    """
+
+    entity_description = UNIDENTIFIED_TODAY
+
+    def __init__(self, coordinator: PetivityCoordinator, feeder_id: str) -> None:
+        super().__init__(coordinator, feeder_id, UNIDENTIFIED_TODAY.key)
+        self._attr_unique_id = f"{coordinator.data.household_id}_{UNIDENTIFIED_TODAY.key}"
+
+    @property
+    def native_value(self) -> float | None:
+        return self.coordinator.data.unidentified_today
 
     @property
     def last_reset(self) -> datetime:
